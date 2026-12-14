@@ -1,0 +1,345 @@
+"""로컬 티켓(.scratch/<기능>/issues/NN-*.md)을 읽어 frontier·겹침·상태를 알려 준다.
+
+사용: python -I -X utf8 tickets.py <기능 폴더 또는 issues 폴더> <명령> [--json]
+명령:
+  list                     티켓마다 번호, 상태, 막는 티켓, 고칠 파일, 확인 명령
+  frontier                 지금 시작할 수 있는 티켓, 진행 중, 기다리는 티켓, BLOCKED와 그 뒤에 막힌 티켓
+  overlap                  지금 함께 돌 수 있는 티켓 중 같은 파일을 고치는 짝
+  check                    티켓 그래프와 양식 검사(오류가 있으면 종료 코드 1)
+  set-status <NN> <상태>   Status 줄만 바꾼다(ready-for-agent, claimed, merged, done, blocked)
+
+티켓에서 읽는 칸(앞의 ** 는 있어도 없어도 된다, 코드 블록 안의 줄은 무시한다):
+  **Blocked by:** None / 없음 / 01, 03 (괄호 안 글은 무시, 항목마다 번호로 시작해야 한다)
+  **Status:** ready-for-agent | claimed | merged | done | blocked
+              merged·done·resolved는 뒤 티켓을 풀어 준다. ## BLOCKED 절이 있으면 blocked로 본다.
+  **고칠 파일:** pnl.py, examples/x.txt   (모르면 "모름")
+  ```check
+  python check_sample.py => 0, OK        한 줄에 명령 하나: <명령> => <종료 코드>[, <출력에 있어야 할 글자>]
+  ```
+"""
+
+import argparse
+import json
+import posixpath
+import re
+import sys
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+STATUSES = ("ready-for-agent", "claimed", "merged", "done", "blocked")
+SATISFIED = {"merged", "done", "resolved"}  # 뒤 티켓을 풀어 주는 상태
+FENCE = re.compile(r"^(?P<tick>`{3,})(?P<info>[^\r\n]*)\r?\n(?P<body>.*?)^(?P=tick)[ \t]*\r?$", re.M | re.S)
+FIELD = re.compile(r"^(?:\*\*)?(?P<key>Blocked by|Status|고칠 파일):(?:\*\*)?[ \t]*(?P<value>[^\r\n]*?)[ \t]*\r?$", re.M)
+STATUS_LINE = re.compile(r"^(?P<pre>(?:\*\*)?Status:(?:\*\*)?[ \t]*)(?P<value>[^\r\n]*?)(?P<post>[ \t]*\r?)$", re.M)
+BLOCKED_SECTION = re.compile(r"^##[ \t]+BLOCKED\b[^\r\n]*\r?$", re.M)
+CHECK_RESULT = re.compile(r"(?P<code>-?\d+)\s*(?:,\s*(?P<expect>.*))?")
+TICKET_FILE = re.compile(r"(?P<id>\d{2,})-.+\.md")
+BLOCKER_ITEM = re.compile(r"#?(?P<num>\d+)\b")
+
+
+def norm_id(number: str) -> str:
+    return f"{int(number):02d}"
+
+
+@dataclass
+class Check:
+    command: str
+    exit: int
+    expect: str | None
+
+
+@dataclass
+class Ticket:
+    id: str
+    title: str
+    path: str
+    status: str | None
+    blocked_by: list[str] | None
+    files: list[str] | None
+    has_files_line: bool
+    checks: list[Check] | None
+    problems: list[str] = field(default_factory=list)
+
+
+class Doc:
+    """티켓 글. 코드 블록 안의 줄은 칸으로 읽지 않는다."""
+
+    def __init__(self, text: str):
+        self.text = text
+        self.fences = list(FENCE.finditer(text))
+
+    def outside(self, pattern: re.Pattern) -> list[re.Match]:
+        return [m for m in pattern.finditer(self.text)
+                if not any(f.start() <= m.start() < f.end() for f in self.fences)]
+
+    def check_bodies(self) -> list[str]:
+        return [f.group("body") for f in self.fences if f.group("info").strip() == "check"]
+
+
+def normalize_path(text: str) -> str:
+    return posixpath.normpath(text.strip().strip("`").strip().replace("\\", "/"))
+
+
+def parse_blocked_by(value: str, problems: list[str]) -> list[str]:
+    head = value.strip().lower()
+    if not head or head.startswith(("none", "없음")):
+        return []
+    blockers = []
+    for item in re.split(r"[,、]", re.sub(r"\([^)]*\)", "", value)):
+        item = item.strip()
+        if not item:
+            continue
+        match = BLOCKER_ITEM.match(item)
+        if match:
+            blockers.append(norm_id(match.group("num")))
+        else:
+            problems.append(f"막는 티켓은 번호로 적어요: '{item}'")
+            blockers.append(f"?{item}")  # 번호를 모르니 풀리지 않는 것으로 둔다
+    return blockers
+
+
+def parse_files(value: str) -> list[str] | None:
+    if value.strip().strip("`") in ("", "모름"):
+        return None
+    return [normalize_path(part) for part in re.split(r"[,、]", value) if part.strip().strip("`")]
+
+
+def parse_checks(bodies: list[str], problems: list[str]) -> list[Check]:
+    checks = []
+    for body in bodies:
+        for line in body.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            command, sep, result = line.rpartition(" => ")
+            match = CHECK_RESULT.fullmatch(result.strip()) if sep else None
+            if not command.strip() or not match:
+                problems.append(f"check 줄 모양이 틀려요(`<명령> => <종료 코드>[, <글자>]`): {line}")
+                continue
+            expect = match.group("expect")
+            expect = expect.strip().strip("`\"'") if expect else None
+            checks.append(Check(command.strip(), int(match.group("code")), expect or None))
+    return checks
+
+
+def read_ticket(path: Path) -> Ticket:
+    doc = Doc(path.read_text(encoding="utf-8-sig"))
+    fields: dict[str, str] = {}
+    for m in doc.outside(FIELD):
+        fields.setdefault(m.group("key"), m.group("value"))
+    title_line = next((l for l in doc.text.splitlines() if l.startswith("# ")), "")
+    title = re.sub(r"^#\s*\d+\s*[:.]\s*", "", title_line).strip() or path.stem
+    problems: list[str] = []
+    status = fields.get("Status")
+    if doc.outside(BLOCKED_SECTION):
+        status = "blocked"
+    bodies = doc.check_bodies()
+    return Ticket(
+        id=norm_id(TICKET_FILE.fullmatch(path.name).group("id")),
+        title=title,
+        path=str(path),
+        status=status,
+        blocked_by=parse_blocked_by(fields["Blocked by"], problems) if "Blocked by" in fields else None,
+        files=parse_files(fields["고칠 파일"]) if "고칠 파일" in fields else None,
+        has_files_line="고칠 파일" in fields,
+        checks=parse_checks(bodies, problems) if bodies else None,
+        problems=problems,
+    )
+
+
+def issues_dir(folder: Path) -> Path:
+    if not folder.is_dir():
+        raise SystemExit(f"폴더가 없어요: {folder}")
+    return folder / "issues" if (folder / "issues").is_dir() else folder
+
+
+def load(folder: Path) -> list[Ticket]:
+    paths = [p for p in issues_dir(folder).glob("*.md") if TICKET_FILE.fullmatch(p.name)]
+    paths.sort(key=lambda p: (int(TICKET_FILE.fullmatch(p.name).group("id")), p.name))
+    return [read_ticket(p) for p in paths]
+
+
+def blocked_root(ticket: Ticket, by_id: dict[str, Ticket], seen: set[str]) -> str | None:
+    """이 티켓이 (거슬러 올라가) BLOCKED 티켓에 막혀 있으면 그 BLOCKED 티켓 번호."""
+    for dep in ticket.blocked_by or []:
+        if dep in seen or dep not in by_id:
+            continue
+        seen.add(dep)
+        if by_id[dep].status == "blocked":
+            return dep
+        root = blocked_root(by_id[dep], by_id, seen)
+        if root:
+            return root
+    return None
+
+
+def frontier(tickets: list[Ticket]) -> dict:
+    by_id = {t.id: t for t in tickets}
+    satisfied = {t.id for t in tickets if t.status in SATISFIED}
+    result = {"frontier": [], "claimed": [], "waiting": {}, "blocked": [], "stuck": {}, "other": {}}
+    for t in tickets:
+        if t.status == "blocked":
+            result["blocked"].append(t.id)
+            continue
+        if t.status in SATISFIED:
+            continue
+        root = blocked_root(t, by_id, {t.id})
+        if root:
+            result["stuck"][t.id] = root
+        elif t.status == "claimed":
+            result["claimed"].append(t.id)
+        elif t.status == "ready-for-agent":
+            missing = [d for d in t.blocked_by or [] if d not in satisfied]
+            if missing:
+                result["waiting"][t.id] = missing
+            else:
+                result["frontier"].append(t.id)
+        else:
+            result["other"][t.id] = t.status
+    return result
+
+
+def overlap(tickets: list[Ticket]) -> dict:
+    state = frontier(tickets)
+    runnable = [t for t in tickets if t.id in state["frontier"] or t.id in state["claimed"]]
+    pairs = []
+    for i, a in enumerate(runnable):
+        for b in runnable[i + 1:]:
+            shared = sorted(set(a.files or []) & set(b.files or []))
+            if shared:
+                pairs.append({"tickets": [a.id, b.id], "files": shared})
+    return {"overlaps": pairs, "unknown_files": [t.id for t in runnable if t.files is None]}
+
+
+def find_cycle(tickets: list[Ticket]) -> list[str] | None:
+    graph = {t.id: list(t.blocked_by or []) for t in tickets}
+    color: dict[str, int] = {}
+    stack: list[str] = []
+
+    def visit(node: str) -> list[str] | None:
+        color[node] = 1
+        stack.append(node)
+        for nxt in graph.get(node, []):
+            if nxt not in graph:
+                continue
+            if color.get(nxt) == 1:
+                return stack[stack.index(nxt):] + [nxt]
+            if nxt not in color:
+                found = visit(nxt)
+                if found:
+                    return found
+        stack.pop()
+        color[node] = 2
+        return None
+
+    for node in graph:
+        if node not in color:
+            found = visit(node)
+            if found:
+                return found
+    return None
+
+
+def check(tickets: list[Ticket]) -> tuple[list[str], list[str]]:
+    errors, warnings = [], []
+    ids = [t.id for t in tickets]
+    for dup in sorted({i for i in ids if ids.count(i) > 1}):
+        errors.append(f"번호 {dup}인 티켓이 둘 이상이에요")
+    known = set(ids)
+    for t in tickets:
+        where = f"{t.id}({Path(t.path).name})"
+        errors += [f"{where}: {p}" for p in t.problems]
+        if t.status is None:
+            errors.append(f"{where}: Status 줄이 없어요")
+        elif t.status not in STATUSES and t.status != "resolved":
+            warnings.append(f"{where}: 상태 '{t.status}'는 {', '.join(STATUSES)} 중 하나가 아니에요(frontier에서 '기타'로 나와요)")
+        if t.blocked_by is None:
+            errors.append(f"{where}: Blocked by 줄이 없어요")
+        for dep in t.blocked_by or []:
+            if dep.startswith("?"):
+                continue  # 이미 위에서 알렸다
+            if dep == t.id:
+                errors.append(f"{where}: 자기 자신에게 막혀 있어요")
+            elif dep not in known:
+                errors.append(f"{where}: 없는 티켓 {dep}에 막혀 있어요")
+        if t.status not in SATISFIED:
+            if not t.has_files_line:
+                warnings.append(f"{where}: 고칠 파일 줄이 없어요(겹침을 알 수 없어요)")
+            if t.checks is None:
+                warnings.append(f"{where}: ```check 블록이 없어요(관문이 명령을 모아 돌릴 수 없어요)")
+    cycle = find_cycle(tickets)
+    if cycle:
+        errors.append(f"막는 관계가 순환해요: {' → '.join(cycle)}")
+    return errors, warnings
+
+
+def set_status(tickets: list[Ticket], ticket_id: str, status: str) -> str:
+    if status not in STATUSES:
+        raise SystemExit(f"상태 '{status}'는 쓸 수 없어요. {', '.join(STATUSES)} 중 하나예요")
+    target = next((t for t in tickets if t.id == ticket_id), None)
+    if target is None:
+        raise SystemExit(f"티켓 {ticket_id}이 없어요")
+    path = Path(target.path)
+    doc = Doc(path.read_bytes().decode("utf-8"))
+    if doc.outside(BLOCKED_SECTION) and status != "blocked":
+        raise SystemExit(f"티켓 {ticket_id}에 ## BLOCKED 절이 있어요. 사람이 그 절을 지운 뒤에 상태를 바꿔요")
+    lines = doc.outside(STATUS_LINE)
+    if not lines:
+        raise SystemExit(f"티켓 {ticket_id}에 Status 줄이 없어요")
+    m = lines[0]
+    new = doc.text[:m.start("value")] + status + doc.text[m.end("value"):]
+    if new != doc.text:
+        path.write_bytes(new.encode("utf-8"))
+    return f"{ticket_id}: {status}"
+
+
+def show(data, as_json: bool, text: str) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2) if as_json else text)
+
+
+def main() -> None:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="로컬 티켓 도구", allow_abbrev=False)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("command", choices=["list", "frontier", "overlap", "check", "set-status"])
+    parser.add_argument("args", nargs="*")
+    parser.add_argument("--json", action="store_true")
+    a = parser.parse_args()
+    tickets = load(a.folder)
+
+    if a.command == "list":
+        rows = [f"{t.id} [{t.status}] {t.title} | 막힘: {', '.join(t.blocked_by or []) or '-'}"
+                f" | 파일: {', '.join(t.files) if t.files else '모름'} | 확인 {len(t.checks or [])}개" for t in tickets]
+        show({"tickets": [asdict(t) for t in tickets]}, a.json, "\n".join(rows) or "티켓 없음")
+    elif a.command == "frontier":
+        s = frontier(tickets)
+        text = "\n".join([
+            f"지금 시작: {', '.join(s['frontier']) or '없음'}",
+            f"진행 중: {', '.join(s['claimed']) or '없음'}",
+            "기다림: " + (", ".join(f"{k}(← {', '.join(v)})" for k, v in s["waiting"].items()) or "없음"),
+            f"BLOCKED: {', '.join(s['blocked']) or '없음'}",
+            "BLOCKED 뒤에 막힘: " + (", ".join(f"{k}(← {v})" for k, v in s["stuck"].items()) or "없음"),
+            "기타 상태: " + (", ".join(f"{k}({v})" for k, v in s["other"].items()) or "없음"),
+        ])
+        show(s, a.json, text)
+    elif a.command == "overlap":
+        o = overlap(tickets)
+        lines = [f"{' · '.join(p['tickets'])}: {', '.join(p['files'])}" for p in o["overlaps"]] or ["겹침 없음"]
+        if o["unknown_files"]:
+            lines.append(f"고칠 파일 모름: {', '.join(o['unknown_files'])}")
+        show(o, a.json, "\n".join(lines))
+    elif a.command == "check":
+        errors, warnings = check(tickets)
+        show({"errors": errors, "warnings": warnings}, a.json,
+             "\n".join([f"오류: {e}" for e in errors] + [f"경고: {w}" for w in warnings]) or "문제 없음")
+        if errors:
+            sys.exit(1)
+    elif a.command == "set-status":
+        if len(a.args) != 2 or not a.args[0].isdigit():
+            raise SystemExit("사용: set-status <NN> <상태>")
+        print(set_status(tickets, norm_id(a.args[0]), a.args[1]))
+
+
+if __name__ == "__main__":
+    main()
