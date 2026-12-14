@@ -51,6 +51,22 @@ class Gate(unittest.TestCase):
         data = json.loads(run.stdout) if run.stdout.strip().startswith("{") else None
         return run.returncode, data, run
 
+    def test_human_steps_block_close_until_recorded(self):
+        self.write("01-a.md", ticket("01", "merged", ["python ok.py a => 0, OK a"],
+                                     extra="\n```human\n실제 주문 => 체결 번호\n```\n"))
+        code, data, _ = self.gate()
+        self.assertEqual(code, 2)  # 닫기 관문: 사람 단계가 남으면 BLOCKED
+        self.assertEqual(data["human_pending"][0]["item"], "실제 주문")
+        code, data, run = self.gate("--no-human")
+        self.assertEqual(code, 0, run.stdout)  # 만들고 합치는 관문: '사람 차례'로만
+        self.assertIn("사람 차례 [01] 1. 실제 주문", self.gate("--no-human", json_out=False)[2].stdout)
+        with open(self.feature / "issues" / "01-a.md", "a", encoding="utf-8") as f:
+            f.write("\n## 사람이 한 일\n\n- [1] 실제 주문 — 체결 77 (터미널에서 확인, 2026-12-14T10:00)\n")
+        code, data, run = self.gate()
+        self.assertEqual(code, 0, run.stdout)
+        self.assertEqual(data["human_pending"], [])
+        self.assertTrue(any(r["kind"] == "human" and "체결 77" in r["output"] for r in data["results"]))
+
     def test_default_runs_merged_and_done_only(self):
         self.write("01-a.md", ticket("01", "merged", ["python ok.py a => 0, OK a"]))
         self.write("02-b.md", ticket("02", "done", ["python ok.py b => 0, OK b"]))

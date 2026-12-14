@@ -61,6 +61,19 @@ class Prompt(unittest.TestCase):
     def implementer(self, num: str = "01", *more: str):
         return self.prompt("implementer", str(self.feature), num, "--base", self.base, "--branch", "spec/feat", *more)
 
+    def test_rework_and_resume_never_reset(self):
+        first = self.implementer()
+        self.assertIn("reset --hard", first.stdout)  # 처음: 시작 커밋에서 출발하지 않았으면 reset
+        again = self.implementer("01", "--resume")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertNotIn("reset --hard", again.stdout)  # 이어 하기: 앞서 한 일이 지워지지 않게
+        self.assertIn("이어 하기", again.stdout)
+        self.assertNotIn("{{", again.stdout)
+        fix = self.prompt("fixer", str(self.feature), "--tickets", "01", "--base", self.base, "--branch", "spec/feat",
+                          "--review", str(Path(self.tmp.name) / "r.md"), "--resume")
+        self.assertNotIn("reset --hard", fix.stdout)
+        self.assertIn("이어 하기", fix.stdout)
+
     def test_implementer_has_everything_filled(self):
         run = self.implementer()
         self.assertEqual(run.returncode, 0, run.stderr)

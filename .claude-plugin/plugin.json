@@ -1,6 +1,6 @@
 {
   "name": "pmstack",
-  "version": "0.2.26",
+  "version": "0.2.27",
   "description": "pstack(일하는 방법: 원칙·검증·깊은 리뷰)과 mattpocock skills(일하는 순서: grill → spec → tickets → implement)를 겹침 없이 합친 로컬 플러그인. 한국어 길잡이 /pmstack:guide 포함.",
   "author": { "name": "local (pstack by Lauren Tan / Michael Denyer, skills by Matt Pocock)" },
   "license": "MIT",

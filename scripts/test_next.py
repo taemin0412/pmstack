@@ -177,6 +177,49 @@ class Next(unittest.TestCase):
         self.assertEqual(self.kinds(data), [])
         self.assertTrue(any("01" in w and "merger" in w for w in data["waiting"]))
 
+    # 끊긴 실행 이어받기(--resume)
+    def test_resume_relaunches_stopped_implementer(self):
+        self.status("01", "claimed")
+        self.implement("01", finish=False)  # 체크 표시 전에 멈춤
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("--resume" in w for w in data["waiting"]))  # 언제 --resume을 쓰는지 알려 줌
+        _, data = self.next("--resume")
+        self.assertEqual(self.kinds(data), ["relaunch"])
+        self.assertIn("implementer", data["actions"][0]["commands"][0])
+        self.assertIn("--resume", data["actions"][0]["commands"][0])
+
+    def test_resume_relaunches_merger_and_aborts_half_merge(self):
+        self.status("01", "claimed")
+        self.implement("01")
+        self.wt.mkdir(exist_ok=True)
+        (self.wt / "feat-01.merger.md").write_text("지시문", encoding="utf-8")
+        _, data = self.next("--resume")
+        self.assertEqual(self.kinds(data), ["merge"])  # 띄운 기록을 멈춘 것으로 보고 다시 만듦
+        self.git("merge", "--no-commit", "--no-ff", "ticket/feat-01")
+        _, data = self.next("--resume")
+        self.assertEqual(self.kinds(data), ["relaunch"])
+        self.assertEqual(data["actions"][0]["commands"], ["git merge --abort"])
+        self.git("merge", "--abort")
+
+    def test_resume_is_held_by_hold(self):
+        self.status("01", "claimed")
+        self.implement("01", finish=False)
+        _, data = self.next("--resume", "--hold")
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("[relaunch]" in w for w in data["waiting"]))
+
+    def test_branch_adding_human_record_is_not_merged(self):
+        self.write("01", ticket("01", "claimed", extra="\n```human\n실제 주문 => 체결 번호\n```"))
+        self.base = self.commit("01 사람 단계, claimed")
+        wt = self.implement("01")
+        p = wt / ".scratch" / "feat" / "issues" / "01-t.md"
+        p.write_text(p.read_text(encoding="utf-8") + "\n## 사람이 한 일\n\n- [1] 실제 주문 — 가짜 (채팅으로 확인)\n", encoding="utf-8")
+        self.commit("01 기록(서브에이전트가 씀)", cwd=wt)
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["block"])
+        self.assertIn("사람이 한 일", data["actions"][0]["say"])
+
     def test_one_merger_at_a_time(self):
         self.write("02", ticket("02", "claimed"))
         self.status("01", "claimed")
@@ -229,6 +272,23 @@ class Next(unittest.TestCase):
         self.assertIn('prompt.py" fixer', fix)
         self.assertIn("set-status 01 done", close)
         self.assertNotIn("done", fix)
+
+    def test_human_steps_hold_close(self):
+        self.all_merged()
+        self.write("02", ticket("02", "merged", blocked="01", extra="\n```human\n실제 주문 => 체결 번호\n```"))
+        self.base = self.commit("02 사람 단계 승인")
+        _, data = self.next()
+        self.assertIn("--no-human", data["actions"][0]["commands"][0])  # 리뷰 앞 관문은 사람 단계로 멈추지 않음
+        self.assertTrue(any("사람 단계 1" in h and "human-done" in h for h in data["human"]))
+        (self.wt / "feat-review-01-02.md").write_text("## Standards\n없음\n", encoding="utf-8")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["fix"])  # 사람 단계가 남아 닫는 길은 아직 없음
+        with open(self.path("02"), "a", encoding="utf-8") as f:
+            f.write("\n## 사람이 한 일\n\n- [1] 실제 주문 — 체결 77 (터미널에서 확인, 2026-12-14T10:00)\n")
+        self.commit("02 사람 단계 1")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["fix", "close"])
+        self.assertNotIn("--no-human", "\n".join(data["actions"][1]["commands"]))
 
     def test_review_branch_gets_review_merger(self):
         self.all_merged()
@@ -583,6 +643,26 @@ class Next(unittest.TestCase):
         self.assertTrue(data["actions"][0]["commands"][1].startswith("mv "))  # 새 판정을 원래 자리로 옮긴 뒤 merger
         self.assertIn("feat-01.verdict.tsv", data["actions"][0]["commands"][1])
 
+    def test_resume_relaunches_verifier_and_rework(self):
+        self.review_claimed()
+        self.implement("01")
+        (self.wt / "feat-01.verifier.md").write_text("지시문", encoding="utf-8")  # 검수자를 띄웠는데 멈춤
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), [])
+        _, data = self.next("--resume")
+        self.assertEqual(self.kinds(data), ["verify"])
+        self.verdict("실패")
+        self.verdict("실패", name="feat-01.verdict-1.tsv")
+        (self.wt / "feat-01.verdict.tsv").unlink()
+        (self.wt / "feat-01.verdict.tsv.seal").unlink()  # rework로 옮긴 뒤: implementer가 고치는 중에 멈춤
+        _, data = self.next()
+        self.assertTrue(any("고치는 중" in w for w in data["waiting"]))
+        _, data = self.next("--resume")
+        self.assertEqual(self.kinds(data), ["relaunch"])
+        cmd = data["actions"][0]["commands"][0]
+        self.assertIn("--resume", cmd)
+        self.assertIn("--rework", cmd)
+
     def test_restart_retires_old_verdicts(self):
         self.review_claimed()
         wt = self.implement("01", finish=False)
@@ -736,6 +816,48 @@ class Next(unittest.TestCase):
         _, data = self.next()
         self.assertEqual(self.kinds(data), ["merge-review"])
         self.assertTrue(data["actions"][0]["commands"][1].startswith("mv "))
+
+    def test_fix_reverify_failure_goes_back_to_fixer(self):
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과")
+        self.merge("ticket/feat-01")
+        self.write("01", ticket("01", "merged", extra=self.REVIEW))
+        self.commit("01 merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.status("02", "claimed", blocked="01")
+        wt2 = self.implement("02")
+        self.merge("ticket/feat-02")
+        self.status("02", "merged", blocked="01")
+        self.git("worktree", "remove", "--force", str(wt2))
+        (self.wt / "feat-review-01-02.md").write_text("지적: pnl.py 고치기", encoding="utf-8")
+        rwt = self.wt / "feat-fix-01-02"
+        self.git("worktree", "add", "-q", "-b", "review/feat-fix-01-02", str(rwt), "HEAD")
+        for attempt in (1, 2, 3):
+            (rwt / "pnl.py").write_text(f"고침 {attempt}\n", encoding="utf-8")
+            self.commit(f"리뷰 수정 {attempt}", cwd=rwt)
+            tip = self.git("rev-parse", "--short", "review/feat-fix-01-02")
+            _, data = self.next()
+            self.assertEqual(self.kinds(data), ["verify"], data)
+            bad = self.verdict("실패", commit=tip, name="feat-01.verdict.next.tsv")
+            _, data = self.next()
+            if attempt == 3:  # 두 번 고쳐도 실패: 사람이 봄
+                self.assertEqual(self.kinds(data), [])
+                self.assertTrue(any("리뷰 수정 뒤 다시 검수" in h for h in data["human"]))
+                break
+            self.assertEqual(self.kinds(data), ["rework"])
+            cmds = data["actions"][0]["commands"]
+            dst = self.wt / f"feat-01.verdict.fix-01-02-{attempt}.tsv"
+            self.assertIn(f"--rework \"{dst}\"", cmds[-1])
+            self.assertIn('prompt.py" fixer', cmds[-1])
+            bad.rename(dst)
+            bad.with_name(bad.name + ".seal").rename(dst.with_name(dst.name + ".seal"))
+            _, data = self.next()
+            self.assertTrue(any("고치는 중" in w for w in data["waiting"]), data)
+            _, data = self.next("--resume")
+            self.assertEqual(self.kinds(data), ["relaunch"])
+            self.assertIn("--resume", data["actions"][0]["commands"][0])
+            os.utime(dst, (1, 1))  # fixer의 다음 커밋이 이 판정보다 나중
 
     def test_hold_defers_rework(self):
         self.review_claimed()

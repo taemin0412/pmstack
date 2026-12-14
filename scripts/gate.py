@@ -22,6 +22,7 @@
   둘째 줄 `seal<탭><값>`이 판정 파일 옆 .seal(검수자 지시문을 만들 때 쓴 해시)과 맞고,
   그 커밋이 지금 HEAD(merge --no-commit 중이면 MERGE_HEAD)에 들어 있고, 그 뒤 그 티켓의 고칠 파일을 바꾼 커밋(합치기 커밋 제외)이
   없고, 모두 통과여야 통과다. 파일이 없거나 낡았으면 BLOCKED(검수자를 띄울 일).
+  --no-human: ```human(사람이 할 되돌릴 수 없는 단계)이 남아도 막지 않고 "사람 차례"로만 보인다(닫기 관문만 이것 없이 돈다).
   --no-review: review 항목을 판정에 넣지 않고 "검수 대기"로만 보인다(implementer가 자기 worktree에서 쓴다).
 판정과 종료 코드: 통과 0 / 실패 1 / BLOCKED 2 (위험 명령, BLOCKED 티켓, 확인 없음, 입력 오류 → 사람이 볼 일).
 """
@@ -167,10 +168,10 @@ def at_base(base: str, path: Path) -> str | None:
     return decode(run.stdout).lstrip("\ufeff") if run.returncode == 0 else None
 
 
-def review_list(text: str | None) -> list[tuple]:
+def review_list(text: str | None, kind: str = "review") -> list[tuple]:
     if text is None:
         return []
-    return [(r.item, r.evidence) for r in T.parse_reviews(T.Doc(text).bodies("review"), [])]
+    return [(r.item, r.evidence) for r in T.parse_reviews(T.Doc(text).bodies(kind), [], kind)]
 
 
 def verdict_root(where: Path) -> Path:
@@ -294,9 +295,11 @@ def reapproved(tickets: list[T.Ticket], ids: set[str], picked: list[str] | None 
 
 def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float,
          base: str | None = None, tagged_only: bool = False, reapprove: set[str] = frozenset(),
-         review: bool = True, verdicts: Path | None = None) -> dict:
+         review: bool = True, verdicts: Path | None = None, human: bool = True) -> dict:
     """base가 있으면, 확인 방법(```check·```review, 명세의 ```smoke)이 그 커밋 때와 다를 때 돌리지 않고 BLOCKED.
-    review가 거짓이면 review 항목은 판정에 넣지 않고 검수 대기로만 보인다."""
+    review가 거짓이면 review 항목은 판정에 넣지 않고 검수 대기로만 보인다.
+    ```human(사람이 할 되돌릴 수 없는 단계)은 티켓에 기록된 것만 통과다. human이 참이면 남은 단계가 있을 때 BLOCKED(닫기 전),
+    거짓이면 "사람 차례"로만 보인다(implementer·merger·리뷰 관문)."""
     if base:
         verify_base(base, folder)
     tickets = T.load(folder)
@@ -313,6 +316,8 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
     reviewed: list[Result] = []
     verified: dict[str, str] = {}  # 검수 티켓 → 검수한 커밋
     pending: list[dict] = []
+    human_pending: list[dict] = []
+    humans_done: list[Result] = []
     where = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
     root = verdicts or verdict_root(where)
     if base:  # 기준 커밋에 있던 티켓을 지우면 관문에서 조용히 빠지지 않게
@@ -343,6 +348,12 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
             if review_list(old) != [(r.item, r.evidence) for r in t.reviews or []]:
                 skipped[t.id] = f"검수 항목(```review)이 기준 커밋 {base} 때와 달라요. 사람이 승인했는지 봐야 해요"
                 continue
+            if review_list(old, "human") != [(h.item, h.evidence) for h in t.humans or []]:
+                skipped[t.id] = f"사람 단계(```human)가 기준 커밋 {base} 때와 달라요. 사람이 승인했는지 봐야 해요"
+                continue
+        humans_done += [Result("human", h.item, 0, h.evidence, [t.id], exit=0, passed=True, output=t.humans_done[n])
+                        for n, h in enumerate(t.humans or [], 1) if n in t.humans_done]
+        human_pending += [{"ticket": t.id, "n": n, "item": h.item, "evidence": h.evidence} for n, h in t.humans_pending()]
         if t.reviews and not review:
             pending += [{"ticket": t.id, "item": r.item, "evidence": r.evidence} for r in t.reviews]
         elif t.reviews:
@@ -379,15 +390,17 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
     ordered = list(results.values()) + smoke_runs
     for r in ordered:
         run(r, where, timeout)
-    ordered += reviewed
-    if skipped or any(r.refused for r in ordered) or not (ordered or pending):
+    ordered += reviewed + humans_done
+    if human and human_pending:
+        skipped["사람"] = "사람 단계가 남았어요: " + ", ".join(f"[{h['ticket']}] {h['n']}. {h['item']}" for h in human_pending)
+    if skipped or any(r.refused for r in ordered) or not (ordered or pending or human_pending):
         verdict = "BLOCKED"
     elif all(r.passed for r in ordered):
         verdict = "통과"
     else:
         verdict = "실패"
     return {"verdict": verdict, "cwd": str(where), "tickets": [t.id for t in chosen], "skipped": skipped, "smoke_skipped": smoke_waiting,
-            "results": [asdict(r) for r in ordered], "review_pending": pending}
+            "results": [asdict(r) for r in ordered], "review_pending": pending, "human_pending": human_pending}
 
 
 RED_WAIVER = re.compile(r"^(?:\*\*)?빨간 확인:(?:\*\*)?[ \t]*필요 없음[^\r\n]*\r?$", re.M)
@@ -499,7 +512,7 @@ def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cw
                 raise GateError(f"미리보기용 복사본을 만들지 못했어요: {e}")
             for r in shows:
                 run(r, look, timeout, head=6000)
-        data = gate(copy / folder_rel, picked, smoke, copy, timeout, reapprove=reapprove, review=False)
+        data = gate(copy / folder_rel, picked, smoke, copy, timeout, reapprove=reapprove, review=False, human=False)
         data["previews"] = [{"command": r.command, "exit": r.exit, "refused": r.refused, "output": r.output} for r in shows]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -556,6 +569,9 @@ def text_report(data: dict) -> str:
         if r["kind"] == "review":
             lines.append(f"{'통과' if r['passed'] else '실패'} [{','.join(r['tickets'])}] 검수: {r['command']} — 증거: {r['output']}")
             continue
+        if r["kind"] == "human":
+            lines.append(f"통과 [{','.join(r['tickets'])}] 사람 단계: {r['command']} — 기록: {r['output']}")
+            continue
         mark = "막음" if r["refused"] else ("통과" if r["passed"] else "실패")
         who = f"[{','.join(r['tickets'])}]" if r["tickets"] else "[smoke]"
         lines.append(f"{mark} {who} {r['command']} → 종료 {r['exit']} (기대 {r['exit_expected']}"
@@ -571,7 +587,12 @@ def text_report(data: dict) -> str:
         lines.append(f"검수 대기 [{pd['ticket']}] {pd['item']} => {pd['evidence']}")
     if data.get("review_pending"):
         lines.append("    ↑ 검수 항목은 이 관문이 판정하지 않아요. 구현한 쪽은 하나씩 직접 대조해 보고에 적고, 판정은 검수자가 해요")
-    if not data["results"] and not data.get("review_pending"):
+    for hp in data.get("human_pending", []):
+        lines.append(f"사람 차례 [{hp['ticket']}] {hp['n']}. {hp['item']} => {hp['evidence']}")
+    if data.get("human_pending"):
+        lines.append("    ↑ 사람 단계는 에이전트가 하지 않아요. 사람이 하거나 승인한 뒤 `tickets.py <기능 폴더> human-done <NN> <번호> "
+                     "--evidence \"...\"`로 기록해요")
+    if not data["results"] and not data.get("review_pending") and not data.get("human_pending"):
         lines.append("돌릴 확인이 없어요")
     for pv in data.get("previews", []):
         state = "막음" if pv["refused"] else "실행 못 함" if pv["exit"] is None else f"종료 {pv['exit']}"
@@ -605,6 +626,8 @@ def main() -> None:
                    help="--witness와 함께: 시험 구현 복사본에서 이 명령을 돌려 출력을 보여 줌(판정과 무관, 여러 번 가능)")
     p.add_argument("--reapprove", metavar="번호",
                    help="--red·--witness와 함께: 다시 승인하려고 고친 BLOCKED 티켓(쉼표)을 BLOCKED가 아닌 것처럼 봄")
+    p.add_argument("--no-human", action="store_true",
+                   help="```human(사람 단계)이 남아도 막지 않고 '사람 차례'로만 보임(implementer·merger·리뷰 관문. 닫기 관문은 빼지 않음)")
     p.add_argument("--no-review", action="store_true", help="```review 항목을 판정에 넣지 않고 검수 대기로만 보임(implementer 관문)")
     p.add_argument("--verdicts", type=Path, metavar="폴더", help="검수 판정 파일 폴더(기본: 저장소 옆 <이름>.wt)")
     p.add_argument("--json", action="store_true")
@@ -635,7 +658,7 @@ def main() -> None:
             data = witness(a.folder, a.witness, picked, not a.no_smoke, a.cwd, a.timeout, a.preview, again)
         else:
             data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke,
-                        review=not a.no_review, verdicts=a.verdicts)
+                        review=not a.no_review, verdicts=a.verdicts, human=not a.no_human)
     except (GateError, SystemExit) as e:  # 입력·확인 방법 고장은 사람이 볼 일(BLOCKED)
         if isinstance(e, SystemExit) and not isinstance(e.code, str):
             raise

@@ -7,10 +7,11 @@
 승인 커밋: {{base}}
 합친 티켓: {{tickets}}
 지킬 확인 파일: {{guard}}
+{{rework_section}}{{resume_section}}
 
 ## 순서
 
-1. 이 worktree가 시작 커밋에서 출발했는지 본다: `git merge-base --is-ancestor {{tip}} HEAD`. 아니면 **이 worktree 안에서만** `git reset --hard {{tip}}`을 한다.
+{{start_step}}
 2. 리뷰 보고의 Standards와 Spec 지적을 모두 고친다. 고칠 때마다 그 동작을 일으키는 테스트를 먼저 쓴다(Skill 도구로 `{{skill_tdd}}`).
    - 지적이 명세와 충돌하거나 "무엇을 만들지"를 바꾸라는 것이면 고치지 말고 BLOCKED 질문으로 남긴다.
 3. 끝나면 통합 브랜치 끝을 합친다: `git merge {{branch}}`.
@@ -28,3 +29,5 @@
 - 커밋할 때 `git add -A`·`git add .`를 쓰지 않고 고친 파일을 이름으로 add한다. `__pycache__`·`*.pyc`·빌드 결과 같은 산출물은 커밋하지 않는다.
 - `git push`, 다른 브랜치 바꾸기, 되돌릴 수 없는 일을 하지 않는다.
 - 검수 판정 파일(`*.verdict*.tsv`)·봉인(`*.seal`)·봉인 열쇠(`~/.pmstack/`)는 읽지도 쓰지도 않는다. 검수 항목의 판정은 검수자 몫이다.
+- 사람 단계(```human)를 실행하거나 `tickets.py human-done`으로 기록하지 않는다. 사람 몫이다.
+- 새 파일을 만들어야 하면 같은 종류의 파일이 이미 있는 폴더에 둔다(테스트는 기존 테스트 옆, 예시 자료는 기존 예시 폴더). 저장소 맨 위나 새 폴더에 만들지 않고, 맞는 자리가 없으면 고칠 파일과 같은 폴더에 둔다. 만든 파일과 그 자리를 고른 이유를 보고에 적는다.

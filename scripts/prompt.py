@@ -1,12 +1,14 @@
 """implement-spec 서브에이전트 지시문을 틀(templates/)에서 만든다. 부모가 말로 쓰지 않고 이 출력을 그대로 넘긴다.
 
 사용:
-  python -I -X utf8 prompt.py implementer <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치> [--rework <검수 판정 파일>]
+  python -I -X utf8 prompt.py implementer <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치> [--rework <검수 판정 파일>] [--resume]
   python -I -X utf8 prompt.py verifier <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치> --source <implementer 브랜치> --worktree <폴더> [--out <판정 파일>]
   python -I -X utf8 prompt.py merger <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치> --source <implementer 브랜치>
   python -I -X utf8 prompt.py merger <기능 폴더> --review-branch <리뷰 수정 브랜치> --tickets 01,02 --base <승인 커밋> --branch <통합 브랜치>
-  python -I -X utf8 prompt.py fixer <기능 폴더> --tickets 01,02 --base <승인 커밋> --branch <통합 브랜치> --review <리뷰 보고 파일>
+  python -I -X utf8 prompt.py fixer <기능 폴더> --tickets 01,02 --base <승인 커밋> --branch <통합 브랜치> --review <리뷰 보고 파일> [--rework <판정 파일> ...] [--resume]
 
+--rework: 검수 실패 뒤 같은 worktree에서 실패 항목만 고치게 한다. --resume: 앞 서브에이전트가 끊긴 같은 worktree에서 이어 한다.
+둘 다 1단계에서 reset하지 않는다(앞서 한 일이 지워지지 않게).
 검수자(verifier): ```review 항목을 implementer가 아닌 눈으로 판정해 판정 파일(gate.py가 읽음)을 쓰게 한다.
 만들기 전에 막는 것(종료 코드 2): 없는 티켓, BLOCKED 티켓, check·review 블록이 모두 없거나 고칠 파일 줄이 없는 티켓, 양식 오류,
 check·smoke의 위험 명령, 없는 커밋·브랜치, implementer인데 통합 브랜치 끝에 그 티켓이 claimed로 커밋되지 않음.
@@ -173,6 +175,15 @@ def review_lines(t: T.Ticket) -> str:
     return "\n".join(f"{n}. {r.item} => {r.evidence}" for n, r in enumerate(t.reviews or [], 1))
 
 
+def human_section(t: T.Ticket) -> str:
+    if not t.humans:
+        return ""
+    return ("\n\n   이 티켓에는 사람이 할 되돌릴 수 없는 단계(```human: 돈·발행·삭제)가 있다. 너는 그 단계를 하지 않는다: 그 앞까지"
+            "(그 단계가 쓸 코드·설정·미리 보기)만 만들고, 단계를 실행하는 명령은 돌리지 않으며 `tickets.py human-done`도 돌리지 "
+            "않는다. 관문은 이 단계를 '사람 차례'로만 보인다. 보고에 사람이 할 일을 어떻게 하면 되는지(명령·화면) 한 줄씩 적는다."
+            "\n\n   ```human\n" + "\n".join(f"   {h.item} => {h.evidence}" for h in t.humans) + "\n   ```")
+
+
 def review_section(t: T.Ticket) -> str:
     if not t.reviews:
         return ""
@@ -186,19 +197,43 @@ def review_section(t: T.Ticket) -> str:
             + "\n".join(f"   {r.item} => {r.evidence}" for r in t.reviews) + "\n   ```")
 
 
-def rework_section(path: Path | None, t: T.Ticket) -> str:
-    if path is None:
+def rework_section(paths: list[Path] | None) -> str:
+    """검수 실패 뒤 다시 하기. 판정 파일마다(fixer는 여러 티켓) 실패한 항목을 보인다."""
+    if not paths:
         return ""
-    if not path.is_file():
-        raise PromptError(f"검수 판정 파일이 없어요: {path}")
-    rows = [l.split("\t", 3) for l in path.read_text(encoding="utf-8-sig").splitlines()[1:] if l.strip()]
-    failed = [r for r in rows if len(r) == 4 and r[2].strip() != "통과"]
-    if not failed:
-        raise PromptError(f"검수 판정 파일에 실패한 항목이 없어요: {path}")
-    lines = "\n".join(f"- {r[1]} — 검수자 증거: {r[3]}" for r in failed)
-    return (f"\n## 다시 하기 (검수 실패)\n\n이 worktree에는 이 티켓을 한 번 구현한 커밋이 있다. 검수자가 아래 항목을 실패로 봤다"
-            f"(판정 파일 {quote(path)}). 이미 한 커밋은 지우지 않고, 실패한 항목만 고쳐 새 커밋으로 남긴다. 검수자의 증거가 "
-            f"틀렸다고 생각되면 고치지 말고 그 근거와 함께 BLOCKED로 보고한다.\n\n{lines}\n")
+    lines = []
+    for path in paths:
+        if not path.is_file():
+            raise PromptError(f"검수 판정 파일이 없어요: {path}")
+        rows = [l.split("\t", 3) for l in path.read_text(encoding="utf-8-sig").splitlines()[1:] if l.strip()]
+        failed = [r for r in rows if len(r) == 4 and r[2].strip() != "통과"]
+        if not failed:
+            raise PromptError(f"검수 판정 파일에 실패한 항목이 없어요: {path}")
+        lines += [f"- {r[1]} — 검수자 증거: {r[3]} (판정 파일 {quote(path)})" for r in failed]
+    return ("\n## 다시 하기 (검수 실패)\n\n이 절이 위 순서의 '만든다·고친다'보다 먼저다: 앞서 한 일(티켓 구현, 리뷰 지적 고침)은 "
+            "이미 커밋돼 있으니 다시 하지 않고, 아래 실패 항목만 고친 뒤 관문·보고 단계를 그대로 한다. "
+            "이 worktree에는 앞서 한 커밋이 있다. 검수자가 아래 항목을 실패로 봤다. 이미 한 커밋은 "
+            "지우지 않고, 실패한 항목만 고쳐 새 커밋으로 남긴다. 검수자의 증거가 틀렸다고 생각되면 고치지 말고 그 근거와 함께 "
+            "BLOCKED로 보고한다.\n\n" + "\n".join(lines) + "\n")
+
+
+def start_step(tip: str, again: bool) -> str:
+    """1단계. 처음이면 시작 커밋에서 출발했는지 보고 아니면 reset. 다시 하기·이어 하기면 이미 이 일을 하던 worktree라
+    reset하지 않는다(그 사이 통합 브랜치가 앞서 갔으면 시작 커밋이 HEAD의 조상이 아니어서, reset이 앞서 한 일을 지운다)."""
+    if not again:
+        return (f"1. 이 worktree가 시작 커밋에서 출발했는지 본다: `git merge-base --is-ancestor {tip} HEAD`. 아니면 "
+                f"**이 worktree 안에서만** `git reset --hard {tip}`을 한다.")
+    return ("1. 이 worktree는 앞서 이 일을 하던 곳이다. `git reset`·`checkout`·`stash`·`clean`을 하지 않는다. `git status`와 "
+            f"`git log --oneline {tip}..HEAD`로 지금까지 한 일을 본다(그 사이 통합 브랜치가 앞서 갔으면 3단계에서 합친다).")
+
+
+def resume_section(resume: bool) -> str:
+    if not resume:
+        return ""
+    return ("\n## 이어 하기 (앞 서브에이전트가 끊김)\n\n앞서 이 worktree에서 일하던 서브에이전트가 보고 없이 멈췄다(세션이 끊김). "
+            "커밋된 일(`git log`)과 커밋 안 된 변경(`git status`, `git diff`)을 먼저 보고, 맞는 것은 이어 쓰고 틀린 것은 고친다. "
+            "커밋 안 된 변경을 이해할 수 없으면 지우지 말고 BLOCKED로 보고한다. 이미 끝나 있으면(관문 통과, 체크 표시 커밋) 다시 "
+            "만들지 말고 관문만 돌려 보고한다.\n")
 
 
 def build(a: argparse.Namespace) -> str:
@@ -224,9 +259,12 @@ def build(a: argparse.Namespace) -> str:
     def with_merged(ids: list[str]) -> list[str]:
         return sorted(set(ids) | merged_now, key=int)
 
+    def no_human(ids: list[str]) -> str:  # 사람 단계는 닫기 전에만 막는다: 만들고 합치는 관문은 '사람 차례'로만 보인다
+        return " --no-human" if any(by_id[i].humans for i in ids if i in by_id) else ""
+
     def merger_gate(ids: list[str]) -> str:
         return (f"python -I -X utf8 {gate_py} {quote(feature)} --tickets {','.join(ids)} --tagged-smoke"
-                f" --cwd {quote(repo)} --base {base}" + verdicts(ids))
+                f" --cwd {quote(repo)} --base {base}" + verdicts(ids) + no_human(ids))
 
     review_mode = a.role == "merger" and a.review_branch
     if a.role == "fixer" or review_mode:
@@ -237,12 +275,16 @@ def build(a: argparse.Namespace) -> str:
         guard = guard_files(repo, tickets, smoke, own)
         gate_ids = with_merged(picked)
         if a.role == "fixer":
+            again = bool(a.rework or a.resume)
             return render("fixer", {**common, "review": a.review, "tickets": ", ".join(gate_ids),
+                                    "start_step": start_step(tip, again), "resume_section": resume_section(a.resume),
+                                    "rework_section": rework_section(a.rework),
                                     "guard": quoted(guard) or "(없음)",
                                     "gate_cmd": f"python -I -X utf8 {gate_py} {feature_rel} --tickets {','.join(gate_ids)}"
                                                 f" --cwd . --base {base}"
                                                 # 리뷰 수정이 검수한 글을 고치면 판정은 낡는다: 다시 검수는 합치기 전 부모(next.py verify) 몫
-                                                + (" --no-review" if any(by_id[i].reviews for i in gate_ids) else "")})
+                                                + (" --no-review" if any(by_id[i].reviews for i in gate_ids) else "")
+                                                + no_human(gate_ids)})
         not_merged = [i for i in picked if by_id[i].status not in MERGED]
         if not_merged:
             raise PromptError(f"리뷰 수정은 합친 티켓 위에서만 합쳐요. 아직 안 합친 티켓: {', '.join(not_merged)}")
@@ -274,10 +316,13 @@ def build(a: argparse.Namespace) -> str:
         return render("implementer", {**values, "other_tickets": other_tickets(t, tickets),
                                       "check_lines": "\n".join(f"   {c.command} => {c.exit}" + (f", {c.expect}" if c.expect else "")
                                                                for c in t.checks or []) or "   (없음: 검수 항목만 있는 티켓)",
-                                      "review_section": review_section(t),
-                                      "rework_section": rework_section(a.rework, t),
+                                      "review_section": review_section(t) + human_section(t),
+                                      "rework_section": rework_section(a.rework),
+                                      "start_step": start_step(tip, bool(a.rework or a.resume)),
+                                      "resume_section": resume_section(a.resume),
                                       "gate_cmd": f"python -I -X utf8 {gate_py} {feature_rel} --tickets {t.id} --no-smoke"
-                                                  + (" --no-review" if t.reviews else "") + f" --cwd . --base {base}"})
+                                                  + (" --no-review" if t.reviews else "") + no_human([t.id])
+                                                  + f" --cwd . --base {base}"})
     if a.role == "verifier":
         if not t.reviews:
             raise PromptError(f"티켓 {t.id}에 ```review 항목이 없어요. 검수자가 볼 것이 없어요")
@@ -311,8 +356,9 @@ def main() -> None:
         s.add_argument("folder", type=Path)
         if role in ("implementer", "verifier"):
             s.add_argument("ticket")
-        if role == "implementer":
-            s.add_argument("--rework", type=Path, help="검수 실패 뒤 다시 하기: 검수 판정 파일")
+        if role in ("implementer", "fixer"):
+            s.add_argument("--rework", type=Path, action="append", help="검수 실패 뒤 다시 하기: 검수 판정 파일(fixer는 여러 번 줄 수 있음)")
+            s.add_argument("--resume", action="store_true", help="앞 서브에이전트가 보고 없이 멈춘 worktree에서 이어 하기")
         if role == "verifier":
             s.add_argument("--source", required=True, help="검수할 implementer 브랜치")
             s.add_argument("--worktree", required=True, type=Path, help="그 브랜치가 꺼내진 worktree 폴더")

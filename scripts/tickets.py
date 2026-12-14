@@ -20,12 +20,22 @@
   모든 숫자 주장 옆에 출처가 있다 => 주장과 출처를 줄 번호로 인용    명령으로 볼 수 없는 검수 항목: <항목> => <증거 모양>
   ```
   review 항목은 구현한 쪽이 아닌 검수자 서브에이전트가 판정한다(gate.py가 그 판정 파일을 읽는다).
+  ```human
+  실제 계좌로 1주 주문을 넣는다 => 체결 내역 화면의 주문 번호    되돌릴 수 없는 단계(돈·발행·삭제): <할 일> => <끝났다고 볼 증거>
+  ```
+  human 항목은 에이전트가 하지 않는다. 사람이 하거나 승인한 뒤 터미널에서 human-done으로 기록한다.
+  **되돌릴 수 없는 일:** 있음: ... 이면 ```human 블록이 있어야 한다(check 오류).
+  human-done <NN> <번호> --evidence "<한 일과 결과>" [--from-chat "<사용자가 채팅에 쓴 말 그대로>"]
+      사람 단계를 티켓 끝 `## 사람이 한 일` 절에 기록한다. 키보드 입력을 받는 터미널에서만 돌고 티켓 번호를 다시 입력해야
+      한다(서브에이전트·스크립트는 거부). --from-chat은 사용자가 채팅으로 "했다"고 한 말을 부모 세션이 옮겨 적을 때만 쓴다.
 """
 
 import argparse
+import datetime
 import json
 import posixpath
 import re
+import subprocess
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -36,9 +46,11 @@ from danger import danger_reason  # noqa: E402
 STATUSES = ("ready-for-agent", "claimed", "merged", "done", "blocked")
 SATISFIED = {"merged", "done", "resolved"}  # 뒤 티켓을 풀어 주는 상태
 FENCE = re.compile(r"^(?P<tick>`{3,})(?P<info>[^\r\n]*)\r?\n(?P<body>.*?)^(?P=tick)[ \t]*\r?$", re.M | re.S)
-FIELD = re.compile(r"^(?:\*\*)?(?P<key>Blocked by|Status|고칠 파일):(?:\*\*)?[ \t]*(?P<value>[^\r\n]*?)[ \t]*\r?$", re.M)
+FIELD = re.compile(r"^(?:\*\*)?(?P<key>Blocked by|Status|고칠 파일|되돌릴 수 없는 일):(?:\*\*)?[ \t]*(?P<value>[^\r\n]*?)[ \t]*\r?$", re.M)
 STATUS_LINE = re.compile(r"^(?P<pre>(?:\*\*)?Status:(?:\*\*)?[ \t]*)(?P<value>[^\r\n]*?)(?P<post>[ \t]*\r?)$", re.M)
 SMOKE_TAG = re.compile(r"^@\d+(?:\s*,\s*\d+)*\s+")
+HUMAN_SECTION = "## 사람이 한 일"
+HUMAN_HEADING = re.compile(r"^## 사람이 한 일[ \t]*\r?$", re.M)
 BLOCKED_SECTION = re.compile(r"^##[ \t]+BLOCKED\b[^\r\n]*\r?$", re.M)
 CHECK_RESULT = re.compile(r"(?P<code>-?\d+)\s*(?:,\s*(?P<expect>.*))?")
 TICKET_FILE = re.compile(r"(?P<id>\d{2,})-.+\.md")
@@ -74,6 +86,12 @@ class Ticket:
     checks: list[Check] | None
     problems: list[str] = field(default_factory=list)
     reviews: list[Review] | None = None
+    humans: list[Review] | None = None  # 사람이 할 되돌릴 수 없는 단계(item: 할 일, evidence: 끝났다고 볼 증거)
+    humans_done: dict[int, str] = field(default_factory=dict)  # 번호(1부터) → 기록된 증거(항목 글이 지금과 같은 것만)
+    irreversible: str | None = None  # **되돌릴 수 없는 일:** 칸 그대로
+
+    def humans_pending(self) -> list[tuple[int, Review]]:
+        return [(n, h) for n, h in enumerate(self.humans or [], 1) if n not in self.humans_done]
 
 
 class Doc:
@@ -140,7 +158,7 @@ def parse_checks(bodies: list[str], problems: list[str]) -> list[Check]:
     return checks
 
 
-def parse_reviews(bodies: list[str], problems: list[str]) -> list[Review]:
+def parse_reviews(bodies: list[str], problems: list[str], kind: str = "review") -> list[Review]:
     reviews = []
     for body in bodies:
         for line in body.splitlines():
@@ -149,10 +167,10 @@ def parse_reviews(bodies: list[str], problems: list[str]) -> list[Review]:
                 continue
             item, sep, evidence = line.rpartition(" => ")
             if not sep or not item.strip() or not evidence.strip():
-                problems.append(f"review 줄 모양이 틀려요(`<검수 항목> => <증거 모양>`): {line}")
+                problems.append(f"{kind} 줄 모양이 틀려요(`<항목> => <증거 모양>`): {line}")
                 continue
             if "\t" in item:
-                problems.append(f"review 항목에 탭을 쓰지 않아요: {line}")
+                problems.append(f"{kind} 항목에 탭을 쓰지 않아요: {line}")
                 continue
             reviews.append(Review(" ".join(item.split()), evidence.strip()))
     return reviews
@@ -171,6 +189,8 @@ def read_ticket(path: Path) -> Ticket:
         status = "blocked"
     bodies = doc.check_bodies()
     review_bodies = doc.bodies("review")
+    human_bodies = doc.bodies("human")
+    humans = parse_reviews(human_bodies, problems, "human") if human_bodies else None
     return Ticket(
         id=norm_id(TICKET_FILE.fullmatch(path.name).group("id")),
         title=title,
@@ -182,7 +202,72 @@ def read_ticket(path: Path) -> Ticket:
         checks=parse_checks(bodies, problems) if bodies else None,
         problems=problems,
         reviews=parse_reviews(review_bodies, problems) if review_bodies else None,
+        humans=humans,
+        humans_done=parse_humans_done(doc, humans or []),
+        irreversible=fields.get("되돌릴 수 없는 일"),
     )
+
+
+def parse_humans_done(doc: "Doc", humans: list[Review]) -> dict[int, str]:
+    """코드 블록 밖 `## 사람이 한 일` 제목 아래(다음 `## ` 제목 전까지)의 `- [번호] 할 일 — 증거` 줄.
+    번호의 항목 글이 지금 ```human 블록과 같을 때만 한 것으로 본다(항목 글에 ` — `가 있어도 되게 앞부분 전체로 대조)."""
+    heads = doc.outside(HUMAN_HEADING)
+    if not heads or not humans:
+        return {}
+    done = {}
+    for m in re.compile(r"^.*$", re.M).finditer(doc.text, heads[0].end()):
+        if any(f.start() <= m.start() < f.end() for f in doc.fences):
+            continue  # 코드 블록 안 줄은 기록이 아니다
+        line = " ".join(m.group().split())
+        if line.startswith("## "):
+            break
+        for n, h in enumerate(humans, 1):
+            prefix = f"- [{n}] {h.item} — "
+            if n not in done and line.startswith(prefix):
+                done[n] = line[len(prefix):].strip()
+    return done
+
+
+def human_done(tickets: list[Ticket], ticket_id: str, n: int, evidence: str, from_chat: str | None) -> str:
+    """사람 단계를 티켓 끝에 기록한다. 사람만: 터미널에서 티켓 번호를 다시 입력받거나, 사용자의 채팅 말을 그대로 옮겨 적는다."""
+    target = next((t for t in tickets if t.id == ticket_id), None)
+    if target is None:
+        raise SystemExit(f"티켓 {ticket_id}이 없어요")
+    if target.status not in SATISFIED:
+        raise SystemExit(f"티켓 {ticket_id}은 아직 합쳐지지 않았어요(상태 {target.status}). 사람 단계는 검수·관문을 거친 코드가 "
+                         "통합 브랜치에 합쳐진 뒤에 해요")
+    issues = Path(target.path).parent
+    dirs = subprocess.run(["git", "-C", str(issues), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+                          capture_output=True, text=True)
+    if dirs.returncode == 0 and len(set(dirs.stdout.split())) == 2:
+        raise SystemExit("worktree(서브에이전트 작업 폴더)에서는 기록하지 않아요. 통합 브랜치 폴더에서 돌려요")
+    if not target.humans or not 1 <= n <= len(target.humans):
+        raise SystemExit(f"티켓 {ticket_id}에 사람 단계 {n}번이 없어요(```human 블록)")
+    if n in target.humans_done:
+        raise SystemExit(f"티켓 {ticket_id}의 사람 단계 {n}번은 이미 기록돼 있어요")
+    if not evidence.strip() or "\n" in evidence:
+        raise SystemExit("--evidence에 한 일과 결과를 한 줄로 적어요")
+    item = target.humans[n - 1]
+    if from_chat is not None:
+        if not from_chat.strip():
+            raise SystemExit("--from-chat에는 사용자가 채팅에 쓴 말을 그대로 적어요")
+        who = f"채팅으로 확인: \"{' '.join(from_chat.split())}\""
+    else:
+        if not sys.stdin.isatty():
+            raise SystemExit("사람이 터미널에서 직접 돌려요(입력을 받을 수 없는 곳에서는 기록하지 않아요). 서브에이전트는 이 명령을 "
+                             "돌리지 않아요. Git Bash(mintty)에서 막히면 PowerShell에서 돌리거나, 채팅으로 Claude에게 했다고 말해요")
+        print(f"티켓 {ticket_id}의 사람 단계 {n}: {item.item}\n끝났다고 볼 증거: {item.evidence}\n적을 증거: {evidence}")
+        if input(f"정말 했거나 승인했으면 티켓 번호({ticket_id})를 입력해요: ").strip().lstrip("0") != ticket_id.lstrip("0"):
+            raise SystemExit("번호가 달라 기록하지 않았어요")
+        who = "터미널에서 확인"
+    path = Path(target.path)
+    raw = path.read_bytes().decode("utf-8")
+    nl = "\r\n" if "\r\n" in raw else "\n"
+    stamp = datetime.datetime.now().isoformat(timespec="minutes")
+    line = f"- [{n}] {item.item} — {' '.join(evidence.split())} ({who}, {stamp})"
+    text = raw.rstrip("\r\n") + nl + (nl + HUMAN_SECTION + nl + nl if not Doc(raw).outside(HUMAN_HEADING) else "") + line + nl
+    path.write_bytes(text.encode("utf-8"))
+    return f"{ticket_id}: 사람 단계 {n} 기록함. 이 티켓 파일만 커밋해요"
 
 
 def issues_dir(folder: Path) -> Path:
@@ -303,6 +388,9 @@ def check(tickets: list[Ticket]) -> tuple[list[str], list[str]]:
         if t.status not in SATISFIED:
             if not t.has_files_line:
                 warnings.append(f"{where}: 고칠 파일 줄이 없어요(겹침을 알 수 없어요)")
+            if (t.irreversible or "").strip().startswith("있음") and not t.humans:
+                (errors if t.status == "ready-for-agent" else warnings).append(  # 이미 시작한 티켓은 진행을 막지 않고 알리기만
+                    f"{where}: 되돌릴 수 없는 일이 '있음'인데 ```human 블록이 없어요(사람이 할 단계와 끝났다고 볼 증거를 적어요)")
             if t.reviews and not t.files:
                 errors.append(f"{where}: ```review 항목이 있으면 고칠 파일을 적어야 해요(모르면 검수 뒤 내용이 바뀌었는지 볼 수 없어요)")
             if t.checks is None and t.reviews is None:
@@ -366,8 +454,10 @@ def main() -> None:
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="로컬 티켓 도구", allow_abbrev=False)
     parser.add_argument("folder", type=Path)
-    parser.add_argument("command", choices=["list", "frontier", "overlap", "check", "set-status"])
+    parser.add_argument("command", choices=["list", "frontier", "overlap", "check", "set-status", "human-done"])
     parser.add_argument("args", nargs="*")
+    parser.add_argument("--evidence", help="human-done: 한 일과 결과(한 줄)")
+    parser.add_argument("--from-chat", help="human-done: 사용자가 채팅에 쓴 말 그대로(부모 세션만)")
     parser.add_argument("--json", action="store_true")
     a = parser.parse_args()
     tickets = load(a.folder)
@@ -375,7 +465,8 @@ def main() -> None:
     if a.command == "list":
         rows = [f"{t.id} [{t.status}] {t.title} | 막힘: {', '.join(t.blocked_by or []) or '-'}"
                 f" | 파일: {', '.join(t.files) if t.files else '모름'} | 확인 {len(t.checks or [])}개"
-                + (f" | 검수 {len(t.reviews)}개" if t.reviews else "") for t in tickets]
+                + (f" | 검수 {len(t.reviews)}개" if t.reviews else "")
+                + (f" | 사람 단계 {len(t.humans) - len(t.humans_pending())}/{len(t.humans)}" if t.humans else "") for t in tickets]
         show({"tickets": [asdict(t) for t in tickets]}, a.json, "\n".join(rows) or "티켓 없음")
     elif a.command == "frontier":
         s = frontier(tickets)
@@ -405,6 +496,10 @@ def main() -> None:
         if len(a.args) != 2 or not a.args[0].isdigit():
             raise SystemExit("사용: set-status <NN> <상태>")
         print(set_status(tickets, norm_id(a.args[0]), a.args[1]))
+    elif a.command == "human-done":
+        if len(a.args) != 2 or not all(x.isdigit() for x in a.args) or a.evidence is None:
+            raise SystemExit('사용: human-done <NN> <번호> --evidence "<한 일과 결과>"')
+        print(human_done(tickets, norm_id(a.args[0]), int(a.args[1]), a.evidence, a.from_chat))
 
 
 if __name__ == "__main__":

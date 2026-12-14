@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "tickets.py"
+HUMAN = "\n\n```human\n실제 계좌로 1주 주문 => 체결 번호\n```\n"
 
 
 def ticket(num: str, title: str, blocked: str = "None (can start immediately)", status: str = "ready-for-agent",
@@ -46,6 +47,73 @@ class Tickets(unittest.TestCase):
         run = self.run_tool(*args, "--json")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         return json.loads(run.stdout)
+
+    # 사람 단계(```human)
+    def test_irreversible_needs_human_block(self):
+        self.write("01-a.md", ticket("01", "가", checks=["python x.py => 0"], extra="\n**되돌릴 수 없는 일:** 있음: 실제 주문\n"))
+        run = self.run_tool("check")
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("```human", run.stdout)
+        self.write("01-a.md", ticket("01", "가", checks=["python x.py => 0"],
+                                     extra="\n**되돌릴 수 없는 일:** 있음: 실제 주문" + HUMAN))
+        self.assertEqual(self.run_tool("check").returncode, 0)
+
+    def test_human_done_records_and_is_read_back(self):
+        path = self.write("01-a.md", ticket("01", "가", checks=["python x.py => 0"], extra=HUMAN))
+        early = self.run_tool("human-done", "01", "1", "--evidence", "x", "--from-chat", "했어")
+        self.assertNotEqual(early.returncode, 0)  # 합쳐지기 전에는 기록 안 함
+        self.assertIn("합쳐지지 않았", early.stderr)
+        path = self.write("01-a.md", ticket("01", "가", status="merged", checks=["python x.py => 0"], extra=HUMAN))
+        self.assertEqual(self.json_of("list")["tickets"][0]["humans_done"], {})
+        piped = self.run_tool("human-done", "01", "1", "--evidence", "체결 123")  # 입력 없는 곳(서브에이전트)에서는 거부
+        self.assertNotEqual(piped.returncode, 0)
+        self.assertNotIn("사람이 한 일", path.read_text(encoding="utf-8"))
+        run = self.run_tool("human-done", "01", "1", "--evidence", "체결 123", "--from-chat", "주문 넣었어")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("## 사람이 한 일", text)
+        self.assertIn('채팅으로 확인: "주문 넣었어"', text)
+        self.assertTrue(self.json_of("list")["tickets"][0]["humans_done"]["1"].startswith("체결 123 (채팅으로 확인"))
+        self.assertNotEqual(self.run_tool("human-done", "01", "1", "--evidence", "x", "--from-chat", "y").returncode, 0)  # 두 번 안 됨
+        self.assertNotEqual(self.run_tool("human-done", "01", "2", "--evidence", "x", "--from-chat", "y").returncode, 0)  # 없는 번호
+        # 항목 글을 바꾸면 옛 기록은 지금 항목을 덮지 않는다
+        path.write_text(text.replace("실제 계좌로 1주 주문", "실제 계좌로 2주 주문", 1), encoding="utf-8")
+        self.assertEqual(self.json_of("list")["tickets"][0]["humans_done"], {})
+
+    def test_human_done_refused_in_linked_worktree(self):
+        repo = Path(self.tmp.name) / "repo"
+        feature = repo / "feat"
+        (feature / "issues").mkdir(parents=True)
+        (feature / "issues" / "01-a.md").write_text(ticket("01", "가", status="merged", checks=["python x.py => 0"], extra=HUMAN),
+                                                     encoding="utf-8")
+        git = lambda *a, cwd=repo: subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                                   capture_output=True, text=True, check=True)
+        git("init", "-q")
+        git("add", "-A")
+        git("commit", "-qm", "준비")
+        wt = Path(self.tmp.name) / "wt"
+        git("worktree", "add", "-q", "-b", "w", str(wt))
+        run = self.run_tool("human-done", "01", "1", "--evidence", "x", "--from-chat", "했어", folder=wt / "feat")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("worktree", run.stderr)
+        ok = self.run_tool("human-done", "01", "1", "--evidence", "x", "--from-chat", "했어", folder=feature)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+    def test_human_record_with_dash_in_item_and_fenced_lines(self):
+        block = "\n\n```human\n주문 — 실계좌로 1주 => 체결 번호\n```\n"
+        self.write("01-a.md", ticket("01", "가", status="merged", checks=["python x.py => 0"], extra=block
+                                     + "\n## 사람이 한 일\n\n```\n- [1] 주문 — 실계좌로 1주 — 가짜(코드 블록 안)\n```\n"))
+        self.assertEqual(self.json_of("list")["tickets"][0]["humans_done"], {})
+        self.write("01-a.md", ticket("01", "가", status="merged", checks=["python x.py => 0"], extra=block
+                                     + "\n## 사람이 한 일\n\n- [1] 주문 — 실계좌로 1주 — 체결 9 (터미널에서 확인)\n"))
+        self.assertEqual(self.json_of("list")["tickets"][0]["humans_done"], {"1": "체결 9 (터미널에서 확인)"})
+
+    def test_irreversible_without_human_only_warns_once_started(self):
+        self.write("01-a.md", ticket("01", "가", status="claimed", checks=["python x.py => 0"],
+                                     extra="\n**되돌릴 수 없는 일:** 있음: 실제 주문\n"))
+        run = self.run_tool("check")
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertIn("경고", run.stdout)
 
     # 읽기
     def test_list_reads_fields(self):
