@@ -185,6 +185,15 @@ class Gate(unittest.TestCase):
         self.spec(["python ok.py"])
         self.assertEqual(self.gate()[0], 2)
 
+    def test_tagged_smoke_skips_untagged_lines(self):
+        self.write("01-a.md", ticket("01", "merged", ["python ok.py a => 0"]))
+        self.spec(["python ok.py {--x} => 0", "@01 python ok.py --y => 0"])
+        code, data, _ = self.gate("--tagged-smoke")
+        self.assertEqual(code, 0)
+        smoke = sorted(r["command"] for r in data["results"] if r["kind"] == "smoke")
+        self.assertEqual(smoke, ["python ok.py --y"])
+        self.assertIn("태그 없음", " ".join(data["smoke_skipped"]))
+
     def test_smoke_line_waits_for_its_tickets(self):
         self.write("01-a.md", ticket("01", "merged", ["python ok.py a => 0"]))
         self.write("02-b.md", ticket("02", "ready-for-agent", ["python ok.py b => 0"], extra="\n## BLOCKED\n"))

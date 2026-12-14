@@ -1,6 +1,6 @@
 """관문: 티켓의 ```check 명령과 명세의 ```smoke 조합을 실제로 돌려 판정한다.
 
-사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke] [--cwd <저장소>] [--timeout 초] [--json]
+사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke | --tagged-smoke] [--cwd <저장소>] [--timeout 초] [--json]
 - 고르는 티켓: --tickets를 주면 그 티켓들, 안 주면 합쳐진 티켓(merged, done) 전부.
 - 명세(<기능 폴더>/spec.md)의 ```smoke 블록: `python pnl.py a.csv {--detail} {--sort pnl} => 0`처럼
   {…}로 묶은 부분을 넣고 빼는 모든 조합(최대 64개)을 돌린다.
@@ -107,8 +107,9 @@ def repo_root(start: Path) -> Path:
     return Path.cwd()
 
 
-def smoke_results(feature: Path, merged: set[str], known: set[str]) -> tuple[list[Result], list[str]]:
-    """명세의 smoke 줄을 조합으로 펼친다. `@01,03 <줄>`은 그 티켓들이 모두 합쳐졌을 때만 돌린다."""
+def smoke_results(feature: Path, merged: set[str], known: set[str], tagged_only: bool = False) -> tuple[list[Result], list[str]]:
+    """명세의 smoke 줄을 조합으로 펼친다. `@01,03 <줄>`은 그 티켓들이 모두 합쳐졌을 때만 돌린다.
+    tagged_only면 태그 없는 줄은 건너뛴다(merger 관문: 아직 안 합친 티켓의 기능이 필요할 수 있음)."""
     spec = feature / "spec.md"
     if not spec.is_file():
         return [], []
@@ -128,6 +129,9 @@ def smoke_results(feature: Path, merged: set[str], known: set[str]) -> tuple[lis
                 problems.append(f"없는 티켓 {', '.join(unknown)}: {line}")
                 continue
             checks = T.parse_checks([tag.group("command") if tag else line], problems)
+            if tagged_only and not tag:
+                waiting += [f"{line} (태그 없음: 통합 관문에서 돈다)"] if checks else []
+                continue
             if not all(i in merged for i in needs):
                 waiting += [line] if checks else []
                 continue
@@ -159,7 +163,7 @@ def verify_base(base: str, folder: Path) -> None:
 
 
 def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float,
-         base: str | None = None) -> dict:
+         base: str | None = None, tagged_only: bool = False) -> dict:
     """base가 있으면, 확인 방법(```check, 명세의 ```smoke)이 그 커밋 때와 다를 때 돌리지 않고 BLOCKED."""
     if base:
         verify_base(base, folder)
@@ -204,14 +208,14 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
             results.setdefault(key, Result("check", c.command, c.exit, c.expect)).tickets.append(t.id)
     if not chosen:
         skipped["-"] = "고른 티켓이 없음(합쳐진 티켓이 없거나 상태를 merged로 바꾸지 않음)"
-    merged = {t.id for t in tickets if t.status in MERGED}
+    merged = {t.id for t in tickets if t.status in MERGED} | {t.id for t in chosen}  # 넘긴 티켓은 합친 것으로 본다(merger는 합친 뒤 상태를 바꾼다)
     spec = feature_dir(folder) / "spec.md"
     if smoke and base:
         now = spec.read_text(encoding="utf-8-sig") if spec.is_file() else None
         if check_list(at_base(base, spec), "smoke") != check_list(now, "smoke"):
             skipped["smoke"] = f"명세의 ```smoke 블록이 기준 커밋 {base} 때와 달라요. 사람이 승인했는지 봐야 해요"
             smoke = False
-    smoke_runs, smoke_waiting = smoke_results(feature_dir(folder), merged, set(by_id)) if smoke else ([], [])
+    smoke_runs, smoke_waiting = smoke_results(feature_dir(folder), merged, set(by_id), tagged_only) if smoke else ([], [])
     ordered = list(results.values()) + smoke_runs
     where = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
     for r in ordered:
@@ -253,6 +257,7 @@ def main() -> None:
     p.add_argument("folder", type=Path)
     p.add_argument("--tickets", help="쉼표로 구분한 티켓 번호(안 주면 merged·done 티켓)")
     p.add_argument("--no-smoke", action="store_true", help="명세의 smoke 조합을 돌리지 않음")
+    p.add_argument("--tagged-smoke", action="store_true", help="smoke 중 @NN 태그가 있는 줄만 돌림(merger 관문)")
     p.add_argument("--cwd", type=Path, help="명령을 돌릴 폴더(기본: 기능 폴더가 든 git 저장소)")
     p.add_argument("--base", help="확인 방법을 승인한 커밋(티켓을 만든 커밋). check·smoke가 그때와 다르면 BLOCKED")
     p.add_argument("--timeout", type=float, default=120, help="명령 하나의 시간 제한(초)")
@@ -260,7 +265,7 @@ def main() -> None:
     a = p.parse_args()
     picked = [T.norm_id(x) for x in a.tickets.split(",") if x.strip()] if a.tickets else None
     try:
-        data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base)
+        data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke)
     except (GateError, SystemExit) as e:  # 입력·확인 방법 고장은 사람이 볼 일(BLOCKED)
         if isinstance(e, SystemExit) and not isinstance(e.code, str):
             raise
