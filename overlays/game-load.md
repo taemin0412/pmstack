@@ -1,0 +1,1 @@
+> **pmstack 덧붙임 (이 PC의 부하 규칙)**: 서브에이전트를 띄우기 전에 `Get-Process LeagueClient*,"League of Legends",TFTClient* -EA SilentlyContinue`로 롤·TFT가 켜져 있는지 본다. 켜져 있으면 동시에 도는 서브에이전트를 **2개까지**로 줄이고(나머지는 순서대로), 게임 프로세스는 절대 끄거나 느리게 하지 않는다. 꺼져 있으면 아래 원래 지시대로 한다.

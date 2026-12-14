@@ -1,0 +1,1 @@
+> **pmstack 덧붙임**: `create-formal-verification-skill`, `maintain-formal-verification-skill`, `statechart`, `tdd`(pstack판), `poteto-help`, `babysit`, `fix-ci`, `get-pr-comments`, `ketchup-video`는 pmstack에서 뺐다. 아래 글에서 이 스킬을 권하거나 링크하면 건너뛴다. pstack `teach`는 여기서 `explain-work`다.

@@ -1,0 +1,68 @@
+{
+  "comment": "sync.py가 읽는 표. vendor 원본에서 어떤 스킬을 가져오고, 빼고, 이름을 바꿀지 적는다. skills/ 폴더는 이 표로 만들어지므로 직접 고치지 않는다.",
+  "sources": {
+    "pstack": {
+      "root": "vendor/pstack/skills",
+      "exclude": [
+        "poteto-help",
+        "tdd",
+        "ketchup-video",
+        "statechart",
+        "create-formal-verification-skill",
+        "maintain-formal-verification-skill",
+        "babysit",
+        "fix-ci",
+        "get-pr-comments"
+      ],
+      "rename": {
+        "teach": "explain-work"
+      },
+      "rewrite": {
+        "pstack:": "pmstack:"
+      }
+    },
+    "mattpocock": {
+      "root": "vendor/mattpocock/skills",
+      "groups": [
+        "engineering",
+        "productivity",
+        "misc"
+      ],
+      "exclude": [
+        "ask-matt",
+        "migrate-to-shoehorn",
+        "scaffold-exercises"
+      ],
+      "rename": {
+        "code-review": "standards-review"
+      },
+      "rewrite": {
+        "`code-review`": "`standards-review`",
+        "\"code-review\"": "\"standards-review\"",
+        "/code-review": "/standards-review"
+      }
+    }
+  },
+  "handwritten": [
+    "src/guide"
+  ],
+  "overlays": {
+    "tdd": "overlays/tdd-cheap-first.md",
+    "swarm": "overlays/game-load.md",
+    "arena": "overlays/game-load.md",
+    "thermos": "overlays/game-load.md",
+    "interrogate": "overlays/game-load.md",
+    "setup-pstack": "overlays/setup-pstack-note.md"
+  },
+  "agents": "vendor/pstack/agents",
+  "guide_references": {
+    "poteto-help.md": {
+      "source": "pstack",
+      "path": "vendor/pstack/skills/poteto-help/SKILL.md"
+    },
+    "ask-matt.md": {
+      "source": "mattpocock",
+      "path": "vendor/mattpocock/skills/engineering/ask-matt/SKILL.md"
+    }
+  }
+}

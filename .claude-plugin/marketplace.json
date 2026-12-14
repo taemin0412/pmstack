@@ -1,0 +1,8 @@
+{
+  "name": "pmstack-local",
+  "owner": { "name": "local" },
+  "description": "이 PC 전용 로컬 마켓플레이스",
+  "plugins": [
+    { "name": "pmstack", "source": "./", "version": "0.1.0", "description": "pstack + mattpocock skills 합본" }
+  ]
+}

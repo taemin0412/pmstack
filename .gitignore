@@ -1,0 +1,5 @@
+# 설치 전 설정 백업(폴더마다 다름, 저장소에 넣지 않음)
+backups/
+__pycache__/
+node_modules/
+*.pyc
