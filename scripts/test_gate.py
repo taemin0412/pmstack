@@ -1,6 +1,7 @@
 """gate.py 시험. 사용: python -I -X utf8 scripts/test_gate.py"""
 
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,9 +41,9 @@ class Gate(unittest.TestCase):
     def spec(self, smoke: list[str]) -> None:
         (self.feature / "spec.md").write_text("# 명세\n\n```smoke\n" + "\n".join(smoke) + "\n```\n", encoding="utf-8")
 
-    def gate(self, *args: str):
+    def gate(self, *args: str, json_out: bool = True):
         run = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(self.feature), "--cwd", str(self.repo),
-                              "--json", *args], capture_output=True, text=True, encoding="utf-8")
+                              *(["--json"] if json_out else []), *args], capture_output=True, text=True, encoding="utf-8")
         data = json.loads(run.stdout) if run.stdout.strip().startswith("{") else None
         return run.returncode, data, run
 
@@ -55,6 +56,131 @@ class Gate(unittest.TestCase):
         self.assertEqual(code, 0, run.stdout + run.stderr)
         self.assertEqual(data["verdict"], "통과")
         self.assertEqual(sorted(r["command"] for r in data["results"]), ["python ok.py a", "python ok.py b"])
+
+    # --red: 구현 전에 확인이 실패(빨강)하는지
+    def test_red_passes_when_open_tickets_still_fail(self):
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python ok.py a => 0, NOT YET", "python ok.py => 0, OK"]))
+        self.write("02-b.md", ticket("02", "merged", ["python ok.py b => 0, OK"]))  # 합친 티켓은 보지 않음
+        code, data, run = self.gate("--red")
+        self.assertEqual(code, 0, run.stdout + run.stderr)
+        self.assertEqual(data["red"], {"01": "빨강"})
+        self.assertEqual(data["witness_hint"], ["01"])  # 지금도 통과하는 확인과 실패하는 확인이 섞임
+        self.assertIn("--witness", self.gate("--red", json_out=False)[2].stdout)
+
+    def test_red_flags_ticket_whose_checks_already_pass(self):
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python ok.py a => 0, NOT YET"]))
+        self.write("04-d.md", ticket("04", "claimed", ["python ok.py => 0, OK"]))  # 04처럼: 옛 동작을 고정
+        code, data, run = self.gate("--red")
+        self.assertEqual(code, 1, run.stdout)
+        self.assertEqual(data["red"], {"01": "빨강", "04": "초록"})
+        text = self.gate("--red", json_out=False)[2].stdout
+        self.assertIn("초록 [04]", text)
+        self.assertIn("빨강 [01] 아직 실패하는 확인: python ok.py a => 0, NOT YET", text)
+
+    def test_red_marks_broken_and_blocked_tickets(self):
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["nosuchcmd_xyz => 0"]))
+        self.write("02-b.md", ticket("02", "ready-for-agent", ["python ok.py b => 0, NOT YET", "python ok.py"]))
+        self.write("03-c.md", ticket("03", "blocked", ["python ok.py c => 0, NOT YET"]))
+        self.write("04-d.md", ticket("04", "ready-for-agent", ["python slow.py => 0"]))
+        code, data, _ = self.gate("--red", "--tickets", "01,02,03,04", "--timeout", "1")
+        self.assertEqual(code, 1)
+        self.assertEqual(data["red"], {"01": "실행 못 함", "02": "양식 오류", "03": "BLOCKED", "04": "실행 못 함"})
+        self.assertEqual(self.gate("--red", "--base", "HEAD")[0], 2)
+        self.assertEqual(self.gate("--red", "--tagged-smoke")[0], 2)
+
+    def test_red_waiver(self):
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python ok.py => 0, OK"],
+                                     extra="\n**빨간 확인:** 필요 없음 — 동작을 바꾸지 않는 정리\n"))
+        code, data, _ = self.gate("--red")
+        self.assertEqual(code, 0)
+        self.assertEqual(data["red"], {"01": "면제"})
+
+    def test_red_picked_tickets_and_errors(self):
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python ok.py => 0, OK"]))
+        self.write("02-b.md", ticket("02", "ready-for-agent", ["python ok.py b => 0, NOT YET"]))
+        self.assertEqual(self.gate("--red", "--tickets", "02")[0], 0)
+        self.write("03-c.md", ticket("03", "ready-for-agent", ["git push => 0"]))
+        self.write("05-e.md", ticket("05", "ready-for-agent", None))
+        code, data, _ = self.gate("--red", "--tickets", "02,03,05")  # 위험 명령·check 없음도 다른 티켓을 막지 않음
+        self.assertEqual(code, 1)
+        self.assertEqual(data["red"], {"02": "빨강", "03": "막음", "05": "확인 없음"})
+        self.assertEqual(self.gate("--red", "--tickets", "09")[0], 2)
+
+    # --witness: 시험 구현을 덮어쓴 복사본에서 모든 확인이 함께 되는지
+    def proto(self, files: dict[str, str]) -> str:
+        d = Path(tempfile.mkdtemp(prefix="proto-"))  # 부를 때마다 새 폴더(앞 경우의 파일이 섞이지 않게)
+        for rel, body in files.items():
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_text(body, encoding="utf-8")
+        self.addCleanup(shutil.rmtree, d, True)
+        return str(d)
+
+    def test_witness_passes_with_prototype_and_leaves_tree_alone(self):
+        (self.repo / "feat.py").write_text('print("OLD")\n', encoding="utf-8")
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python feat.py => 0, NEW", "python ok.py => 0, OK"]))
+        self.write("02-b.md", ticket("02", "blocked", ["python feat.py => 0, NEVER"]))  # BLOCKED는 빼고 본다
+        code, data, run = self.gate("--witness", self.proto({"feat.py": 'print("NEW")\n'}))
+        self.assertEqual(code, 0, run.stdout + run.stderr)
+        self.assertEqual(data["tickets"], ["01"])
+        self.assertEqual(data["witness"]["files"], ["feat.py"])
+        self.assertEqual((self.repo / "feat.py").read_text(encoding="utf-8"), 'print("OLD")\n')
+
+    def test_witness_fails_when_checks_cannot_all_pass(self):
+        (self.repo / "feat.py").write_text('print("OLD")\n', encoding="utf-8")
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python feat.py => 0, NEW"]))
+        self.write("02-b.md", ticket("02", "ready-for-agent", ["python feat.py => 1"]))
+        code, data, run = self.gate("--witness", self.proto({"feat.py": 'print("NEW")\n'}))
+        self.assertEqual(code, 1, run.stdout)
+        self.assertIn("모순", self.gate("--witness", self.proto({"feat.py": 'print("NEW")\n'}), json_out=False)[2].stdout)
+
+    def test_witness_refuses_bad_input(self):
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python ok.py => 0, OK"]))
+        for args, why in [((self.proto({".scratch/feat/issues/01-a.md": "x"}),), "티켓·명세"),
+                          ((self.proto({".SCRATCH/FEAT/issues/01-a.md": "x"}),), "티켓·명세"),  # 윈도우는 대소문자 무시
+                          ((self.proto({"ok.py": "x"}), "--base", "HEAD"), "--base"),
+                          ((self.proto({"ok.py": "x"}), "--red"), "--red"),
+                          ((self.tmp.name + "-none",), "비었어요")]:
+            code, _, run = self.gate("--witness", *args)
+            self.assertEqual(code, 2)
+            self.assertIn(why, run.stderr)
+
+    def test_witness_copies_whole_tree_and_protects_uncommitted_files(self):
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / ".gitignore").write_text("secret.txt\n", encoding="utf-8")
+        (self.repo / "secret.txt").write_text("S", encoding="utf-8")
+        (self.repo / "exp.txt").write_text("HELLO", encoding="utf-8")
+        (self.repo / "look.py").write_text(
+            'import pathlib\nprint(pathlib.Path("exp.txt").read_text(), pathlib.Path("secret.txt").exists())\n', encoding="utf-8")
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python look.py => 0, HELLO True", "python feat.py => 0, NEW",
+                                                                 "git rev-parse --is-inside-work-tree => 0, true"]))
+        code, _, run = self.gate("--witness", self.proto({"feat.py": 'print("NEW")\n'}))  # 무시 파일과 .git도 복사본에 있다
+        self.assertEqual(code, 0, run.stdout + run.stderr)
+        code, _, run = self.gate("--witness", self.proto({"exp.txt": "BYE"}))  # 커밋 안 된 파일(새 기대 파일일 수 있음)은 못 덮어씀
+        self.assertEqual(code, 2)
+        self.assertIn("exp.txt", run.stderr)
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "c"], check=True)
+        subprocess.run([*git, "mv", "look.py", "seen.py"], check=True)  # 이름 바꿈: 옛·새 이름 둘 다 보호
+        for name in ["look.py", "seen.py"]:
+            code, _, run = self.gate("--witness", self.proto({name: "x"}))
+            self.assertEqual(code, 2, name)
+        self.assertEqual(self.gate("--witness", self.proto({"exp.txt": "BYE"}))[0], 1)  # 커밋된 뒤에는 덮어쓸 수 있다(그래서 실패)
+
+    def test_witness_runs_in_linked_worktree(self):  # .git이 파일인 worktree: 그 파일은 복사하지 않는다
+        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "c"], check=True)
+        wt = Path(tempfile.mkdtemp(prefix="wt-")) / "w"
+        self.addCleanup(shutil.rmtree, wt.parent, True)
+        subprocess.run([*git, "worktree", "add", "-q", str(wt)], check=True)
+        feature = wt / ".scratch" / "feat"
+        (feature / "issues").mkdir(parents=True)
+        (feature / "issues" / "01-a.md").write_text(ticket("01", "ready-for-agent", ["python ok.py => 0, OK"]), encoding="utf-8")
+        run = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(feature), "--witness", self.proto({"new.py": "x"})],
+                             capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_wrong_exit_or_missing_text_fails(self):
         self.write("01-a.md", ticket("01", "merged", ["python ok.py a => 1", "python ok.py b => 0, NOPE"]))

@@ -1,6 +1,6 @@
 """관문: 티켓의 ```check 명령과 명세의 ```smoke 조합을 실제로 돌려 판정한다.
 
-사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke | --tagged-smoke] [--cwd <저장소>] [--timeout 초] [--json]
+사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke | --tagged-smoke | --red | --witness <폴더>] [--cwd <저장소>] [--timeout 초] [--json]
 - 고르는 티켓: --tickets를 주면 그 티켓들, 안 주면 합쳐진 티켓(merged, done) 전부.
 - 명세(<기능 폴더>/spec.md)의 ```smoke 블록: `python pnl.py a.csv {--detail} {--sort pnl} => 0`처럼
   {…}로 묶은 부분을 넣고 빼는 모든 조합(최대 64개)을 돌린다.
@@ -8,6 +8,11 @@
 - 지우기·내보내기 같은 위험한 모양의 명령은 돌리지 않는다(danger.py).
 - --base <커밋>: 티켓의 ```check와 명세의 ```smoke가 그 커밋 때와 다르면 돌리지 않는다(확인 몰래 약화 막기).
 - smoke 줄 앞에 `@01,03`을 붙이면 그 티켓들이 모두 merged·done일 때만 돌린다.
+- --red: 구현 전 빨간 확인(안 끝난 티켓의 check가 이미 다 통과하면 사람이 볼 일).
+- --witness <폴더>: 증인 검사. 작업 트리 복사본(.git·무시 파일 포함 통째로)에 <폴더>의 시험 구현 파일을 같은 경로로 덮어쓰고, 고른 티켓
+  (기본: BLOCKED 아닌 전부)의 check·smoke를 함께 돌린다. 통과하면 그 확인들은 함께 될 수 있다. 작업 트리는 그대로다.
+  티켓·명세와 (git이면) 커밋 안 된 파일은 덮어쓰지 않는다.
+--red의 종료 코드: 모든 티켓이 빨강·면제면 0, 아니면 1, 입력 오류 2.
 판정과 종료 코드: 통과 0 / 실패 1 / BLOCKED 2 (위험 명령, BLOCKED 티켓, 확인 없음, 입력 오류 → 사람이 볼 일).
 """
 
@@ -20,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -230,8 +236,152 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
             "results": [asdict(r) for r in ordered]}
 
 
+RED_WAIVER = re.compile(r"^(?:\*\*)?빨간 확인:(?:\*\*)?[ \t]*필요 없음[^\r\n]*\r?$", re.M)
+
+
+def red(folder: Path, picked: list[str] | None, cwd: Path | None, timeout: float) -> dict:
+    """구현 전 빨간 확인: 아직 안 끝난 티켓의 check가 이미 모두 통과(초록)하면 그 티켓은 바뀔 동작을 못 잡거나,
+    옛 동작을 고정해 요구와 부딪히거나, 다른 티켓이 이미 그 일을 했다. `**빨간 확인:** 필요 없음 — 이유` 줄로 면제한다."""
+    tickets = T.load(folder)
+    by_id = {t.id: t for t in tickets}
+    if picked is not None:
+        unknown = [i for i in picked if i not in by_id]
+        if unknown:
+            raise GateError(f"없는 티켓: {', '.join(unknown)}")
+        chosen = [by_id[i] for i in picked]
+    else:
+        chosen = [t for t in tickets if t.status not in T.SATISFIED and t.status != "blocked"]
+    where = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
+    states: dict[str, str] = {}
+    hint: list[str] = []  # 지금도 통과하는 확인(옛 동작 지킴)과 실패하는 확인이 섞인 티켓: 함께 될 수 있는지 증인 검사로 본다
+    ordered: list[Result] = []
+    for t in chosen:
+        if t.status == "blocked":
+            states[t.id] = "BLOCKED"
+            continue
+        if t.problems:
+            states[t.id] = "양식 오류"
+            continue
+        if not t.checks:
+            states[t.id] = "확인 없음"
+            continue
+        if T.Doc(Path(t.path).read_text(encoding="utf-8-sig")).outside(RED_WAIVER):
+            states[t.id] = "면제"
+            continue
+        runs = [Result("check", c.command, c.exit, c.expect, [t.id]) for c in t.checks]
+        for r in runs:
+            run(r, where, timeout)
+        states[t.id] = ("막음" if any(r.refused for r in runs) else "실행 못 함" if any(r.exit is None for r in runs)
+                        else "초록" if all(r.passed for r in runs) else "빨강")
+        if states[t.id] == "빨강" and any(r.passed for r in runs):
+            hint.append(t.id)
+        ordered += runs
+    verdict = "빨강" if set(states.values()) <= {"빨강", "면제"} else "사람이 볼 티켓 있음"
+    return {"mode": "red", "verdict": verdict, "cwd": str(where), "red": states, "witness_hint": hint,
+            "results": [asdict(r) for r in ordered]}
+
+
+def uncommitted(src: Path) -> set[str]:
+    """git 저장소면 커밋 안 된 파일(새 파일·고친 파일)의 경로(소문자). 방금 쓴 기대 파일·확인 도구일 수 있어 덮어쓰지 않는다."""
+    out = subprocess.run(["git", "-C", str(src), "status", "--porcelain", "-z", "--untracked-files=all"], capture_output=True)
+    if out.returncode != 0:
+        return set()
+    names = set()
+    items = iter(out.stdout.decode("utf-8", "replace").split("\0"))
+    for item in items:
+        if len(item) > 3:
+            names.add(item[3:].casefold())
+            if item[0] in "RC":  # 이름 바꿈은 옛 이름이 다음 칸에 따로 온다
+                names.add(next(items, "").casefold())
+    return names
+
+
+def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float) -> dict:
+    """증인 검사: 시험 구현으로 모든 확인을 함께 통과시킬 수 있는지 작업 트리 복사본에서 본다."""
+    src = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
+    try:
+        folder_rel = folder.resolve().relative_to(src)
+        feat_rel = feature_dir(folder).resolve().relative_to(src)
+    except ValueError:
+        raise GateError(f"기능 폴더가 {src} 안에 없어요")
+    proto = proto.resolve()
+    patch = sorted(p for p in proto.rglob("*") if p.is_file()) if proto.is_dir() else []
+    if not patch:
+        raise GateError(f"시험 구현 폴더가 없거나 비었어요: {proto}")
+    rels = [p.relative_to(proto) for p in patch]
+    low = lambda r: r.as_posix().casefold()  # 윈도우는 대소문자를 가리지 않는다
+    guarded = ((feat_rel / "issues").as_posix().casefold() + "/", (feat_rel / "spec.md").as_posix().casefold())
+    bad = [r for r in rels if low(r).startswith(guarded[0]) or low(r) == guarded[1] or ".git" in low(r).split("/")]
+    if bad:
+        raise GateError("시험 구현이 티켓·명세(또는 .git)를 덮어써요: " + ", ".join(r.as_posix() for r in bad))
+    fresh = uncommitted(src) if (src / ".git").exists() else set()
+    bad = [r for r in rels if low(r) in fresh]
+    if bad:
+        raise GateError("시험 구현이 커밋 안 된 파일을 덮어써요(새 기대 파일·확인 도구일 수 있어요. 구현 파일만 넣거나, "
+                        "구현 파일이면 먼저 커밋해요): " + ", ".join(r.as_posix() for r in bad))
+    if picked is None:
+        picked = [t.id for t in T.load(folder) if t.status != "blocked"]
+    tmp = Path(tempfile.mkdtemp(prefix="witness-"))
+    try:
+        copy = tmp / src.name
+        try:  # 무시 파일과 .git까지 통째로(빠진 자료 때문에 가짜 모순이 나지 않게, check 안의 git도 돌게)
+            linked = (src / ".git").is_file()  # linked worktree의 .git 파일은 원본 index를 가리키니 복사하지 않는다
+            shutil.copytree(src, copy, symlinks=True,
+                            ignore=lambda d, names: [".git"] if linked and Path(d) == src else [])
+            for p, rel in zip(patch, rels):
+                (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(p, copy / rel)
+        except (OSError, shutil.Error) as e:
+            raise GateError(f"작업 트리를 복사하지 못했어요: {e}")
+        data = gate(copy / folder_rel, picked, smoke, copy, timeout)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    data["cwd"] = f"{src}의 복사본"
+    data["witness"] = {"from": str(proto), "files": [r.as_posix() for r in rels]}
+    return data
+
+
+def shown(r: dict) -> str:
+    return f"{r['command']} => {r['exit_expected']}" + (f", {r['expect']}" if r["expect"] else "")
+
+
+def red_report(data: dict) -> str:
+    lines = [f"폴더: {data['cwd']}", "빨간 확인(구현 전에는 확인이 실패해야 해요):"]
+    for tid, state in data["red"].items():
+        if state == "초록":
+            lines.append(f"초록 [{tid}] 확인이 모두 이미 통과해요: 바뀔 동작을 확인이 못 잡거나, 옛 동작을 고정해 요구와 "
+                         "부딪히거나, 다른 티켓이 이미 그 일을 했어요. claim하지 말고 사람에게 물어요")
+        elif state == "막음":
+            lines.append(f"막음 [{tid}] check에 위험 명령이 있어 돌리지 않았어요. 사람이 확인해요")
+        elif state == "실행 못 함":
+            broken = [r["output"] for r in data["results"] if tid in r["tickets"] and r["exit"] is None]
+            lines.append(f"실행 못 함 [{tid}] 확인 명령이 돌지 않았어요(고장 난 확인이에요): {'; '.join(broken)}")
+        elif state == "양식 오류":
+            lines.append(f"양식 오류 [{tid}] 티켓 양식이 틀려요. `tickets.py <기능 폴더> check`로 보고 고쳐요")
+        elif state == "BLOCKED":
+            lines.append(f"BLOCKED [{tid}] 사람이 풀기 전에는 보지 않아요")
+        elif state == "확인 없음":
+            lines.append(f"확인 없음 [{tid}] ```check 블록이 없어요. 티켓에 확인 명령을 적어야 해요")
+        elif state == "면제":
+            lines.append(f"면제 [{tid}] `빨간 확인: 필요 없음` 줄이 있어요")
+        else:
+            failing = [shown(r) for r in data["results"] if tid in r["tickets"] and not r["passed"]]
+            lines.append(f"빨강 [{tid}] 아직 실패하는 확인: {'; '.join(failing)}")
+            if tid in data["witness_hint"]:
+                keep = [shown(r) for r in data["results"] if tid in r["tickets"] and r["passed"]]
+                lines.append(f"    지금도 통과하는 확인(옛 동작 지킴): {'; '.join(keep)}. 둘이 함께 될 수 있는지 "
+                             "시험 구현을 만들어 `--witness <폴더>`로 보세요")
+    if not data["red"]:
+        lines.append("볼 티켓이 없어요")
+    lines.append(f"판정: {data['verdict']}")
+    return "\n".join(lines)
+
+
 def text_report(data: dict) -> str:
     lines = [f"폴더: {data['cwd']}", f"티켓: {', '.join(data['tickets']) or '없음'}"]
+    if "witness" in data:
+        lines.insert(0, f"증인 검사: {data['witness']['from']}의 시험 구현 {len(data['witness']['files'])}개"
+                        f"({', '.join(data['witness']['files'])})를 덮어쓴 복사본에서 돌렸어요")
     for r in data["results"]:
         mark = "막음" if r["refused"] else ("통과" if r["passed"] else "실패")
         who = f"[{','.join(r['tickets'])}]" if r["tickets"] else "[smoke]"
@@ -246,6 +396,9 @@ def text_report(data: dict) -> str:
         lines.append(f"smoke 기다림(티켓이 아직 안 합쳐짐): {line}")
     if not data["results"]:
         lines.append("돌릴 확인이 없어요")
+    if "witness" in data and data["verdict"] == "실패":
+        lines.append("시험 구현을 고쳐도 위 확인들을 함께 통과시킬 수 없으면, 실패한 확인과 통과한 확인이 서로 모순일 수 있어요. "
+                     "기대 파일을 시험 구현에 맞춰 고치지 말고 사람에게 물어요")
     lines.append(f"판정: {data['verdict']}")
     return "\n".join(lines)
 
@@ -261,11 +414,31 @@ def main() -> None:
     p.add_argument("--cwd", type=Path, help="명령을 돌릴 폴더(기본: 기능 폴더가 든 git 저장소)")
     p.add_argument("--base", help="확인 방법을 승인한 커밋(티켓을 만든 커밋). check·smoke가 그때와 다르면 BLOCKED")
     p.add_argument("--timeout", type=float, default=120, help="명령 하나의 시간 제한(초)")
+    p.add_argument("--red", action="store_true",
+                   help="구현 전 빨간 확인: 안 끝난 티켓(또는 --tickets)마다 check가 실패하는지. 빨강·면제만이면 종료 0, 아니면 1")
+    p.add_argument("--witness", type=Path, metavar="폴더",
+                   help="증인 검사: 시험 구현 파일을 같은 경로로 덮어쓴 복사본에서 확인을 함께 돌림(기본: BLOCKED 아닌 티켓 전부)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
     picked = [T.norm_id(x) for x in a.tickets.split(",") if x.strip()] if a.tickets else None
+    if (a.witness or a.red) and (a.base or a.tagged_smoke) or (a.witness and a.red):
+        print("판정: BLOCKED — --red·--witness는 서로, 그리고 --base·--tagged-smoke와 함께 쓰지 않아요", file=sys.stderr)
+        sys.exit(2)
+    if a.red:
+        try:
+            data = red(a.folder, picked, a.cwd, a.timeout)
+        except (GateError, SystemExit) as e:
+            if isinstance(e, SystemExit) and not isinstance(e.code, str):
+                raise
+            print(f"판정: BLOCKED — {e}", file=sys.stderr)
+            sys.exit(2)
+        print(json.dumps(data, ensure_ascii=False, indent=2) if a.json else red_report(data))
+        sys.exit(0 if data["verdict"] == "빨강" else 1)
     try:
-        data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke)
+        if a.witness:
+            data = witness(a.folder, a.witness, picked, not a.no_smoke, a.cwd, a.timeout)
+        else:
+            data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke)
     except (GateError, SystemExit) as e:  # 입력·확인 방법 고장은 사람이 볼 일(BLOCKED)
         if isinstance(e, SystemExit) and not isinstance(e.code, str):
             raise

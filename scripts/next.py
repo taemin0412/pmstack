@@ -210,11 +210,15 @@ def plan(s: State) -> dict:
     if front["frontier"]:
         ids = front["frontier"]
         shared = [p for p in T.overlap(s.tickets)["overlaps"] if set(p["tickets"]) & set(ids)]
-        say = "frontier 티켓을 claimed로 바꿔 그 티켓 파일만 커밋해요. 그다음 next.py를 다시 돌리면 시작 명령이 나와요"
+        say = ("먼저 빨간 확인을 돌려요(구현 전에는 check가 실패해야 해요). 종료 1이면 `빨강`·`면제`가 아닌 티켓(초록·막음·확인 없음)은 "
+               "claim 명령에서 빼고, 그 티켓 끝에 `## BLOCKED` 절(빨간 확인 결과와 사람에게 물을 질문)을 붙이고 "
+               "`set-status <NN> blocked`를 해요(커밋하지 않아요. 그래야 다시 claim으로 나오지 않아요). 초록은 확인이 바뀔 동작을 못 잡거나, 옛 동작을 고정해 요구와 부딪히거나, "
+               "다른 티켓이 이미 그 일을 했다는 뜻이에요. 나머지 frontier 티켓을 claimed로 바꿔 그 티켓 파일만 커밋하고, next.py를 다시 돌리면 시작 명령이 나와요")
         if shared:
             say += ". 같은 파일을 고치는 티켓이 함께 돌아요(merger가 충돌을 풀어요): " + \
                    "; ".join(f"{' · '.join(p['tickets'])}: {', '.join(p['files'])}" for p in shared)
-        actions.append(Action("claim", say, s.set_status(ids, "claimed", f"{s.name} {','.join(ids)} claimed"), ids))
+        red_cmd = f"{s.tool('gate.py')} {q(s.rel)} --red --tickets {','.join(ids)}"
+        actions.append(Action("claim", say, [red_cmd] + s.set_status(ids, "claimed", f"{s.name} {','.join(ids)} claimed"), ids))
     for t in to_start:
         branch, wt = f"ticket/{s.name}-{t.id}", s.wt(t.id)
         brief = s.wt_root / f"{s.name}-{t.id}.implementer.md"

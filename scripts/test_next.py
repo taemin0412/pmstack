@@ -88,6 +88,7 @@ class Next(unittest.TestCase):
         self.assertEqual(self.kinds(data), ["claim"])
         self.assertEqual(data["actions"][0]["tickets"], ["01"])
         self.assertIn("set-status 01 claimed", "\n".join(data["actions"][0]["commands"]))
+        self.assertIn('gate.py" ".scratch/feat" --red --tickets 01', data["actions"][0]["commands"][0])  # claim 전에 빨간 확인
         self.assertTrue(any("02" in w for w in data["waiting"]))
 
     def test_parallel_frontier_with_shared_file(self):
@@ -97,6 +98,7 @@ class Next(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(data["actions"][0]["tickets"], ["01", "02"])
         self.assertIn("01 · 02: pnl.py", data["actions"][0]["say"])
+        self.assertIn("## BLOCKED", data["actions"][0]["say"])  # 초록 티켓은 BLOCKED로 기록해야 다시 claim이 안 나온다
 
     def test_uncommitted_status_comes_first(self):
         self.write("01", ticket("01", "claimed"))
