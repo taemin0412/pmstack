@@ -16,6 +16,9 @@ worktree와 지시문 파일은 --wt-root(기본: 저장소 옆 <저장소 이�
 리뷰 기준점과 끝 요약의 log·diff는 여기서부터다. 지난 실행이 done으로 닫은 커밋보다 앞은 세지 않는다. 지난 실행을 done 없이
 버려 남은 브랜치는 이번 것과 구별할 수 없으니, 승인 커밋을 바꿨으면 --origin <이번 실행의 처음 승인 커밋>으로 정해 준다.
 --hold: 사람의 답을 기다리는 동안(중간 멈춤, 방향 반대) 새 claim·start·restart·merge·리뷰·닫기·끝 보고를 할 일에서 빼고 "미룸"으로만 보인다.
+검수(```review 항목이 있는 티켓): implementer가 끝나면 합치기 전에 verify(검수자 서브에이전트가 판정 파일
+<기능>-<NN>.verdict.tsv를 씀). 그 브랜치 끝을 모두 통과로 판정했으면 merge, 실패면 rework(판정 파일을 .verdict-<n>.tsv로
+옮기고 같은 worktree에서 implementer를 다시, 2번까지), 그래도 실패면 block(BLOCKED로 사람에게).
 단계(phase): tickets, busy(합치는 중), review, close, done(끝), human(BLOCKED 때문에 멈춤).
 종료 코드: 0 계산함(할 일이 없어도), 2 입력·상태 오류.
 """
@@ -33,11 +36,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tickets as T  # noqa: E402
-from gate import decode, feature_dir, repo_root  # noqa: E402
+from gate import decode, feature_dir, repo_root, seal_ok, seal_path  # noqa: E402
 from prompt import guard_files  # noqa: E402
 
 PY = "python -I -X utf8"
-HELD = ("claim", "start", "restart", "merge", "review", "fix", "merge-review", "close", "report")  # --hold 때 미루는 할 일
+HELD = ("claim", "start", "restart", "rework", "merge", "review", "fix", "merge-review", "close", "report")  # --hold 때 미루는 할 일
 ARTIFACTS = "__pycache__·*.pyc·빌드 결과 같은 산출물"
 STATUS_LINE = re.compile(r"^[\s*_-]*Status:")  # 낡음 판정에서 상태 줄은 빼고 비교
 ADDED_DONE = re.compile(r"^\+[\s*_-]*Status:[\s*]*done[\s*]*$")  # 티켓을 done으로 닫은 diff 줄
@@ -174,7 +177,108 @@ class State:
         return [self.tickets_cmd("set-status", i, status) for i in ids] + [f'git commit -m "{message}" -- {files}']
 
     def gate_cmd(self, ids: list[str]) -> str:
-        return f"{self.tool('gate.py')} {q(self.rel)} --tickets {','.join(ids)} --base {self.base}"
+        return f"{self.tool('gate.py')} {q(self.rel)} --tickets {','.join(ids)} --base {self.base}" + self.verdicts_opt("--verdicts")
+
+    def verdicts_opt(self, flag: str) -> str:
+        """검수 항목이 있는 기능이면 판정 파일 폴더를 도구에 넘긴다(gate.py --verdicts, prompt.py --wt-root)."""
+        return f" {flag} {q(self.wt_root)}" if any(t.reviews for t in self.tickets) else ""
+
+    # 검수
+    def verdict(self, t: T.Ticket) -> Path:
+        return self.wt_root / f"{self.name}-{t.id}.verdict.tsv"
+
+    def failed_verdicts(self, t: T.Ticket) -> list[Path]:
+        """검수에 실패해 옮겨 둔 판정 파일(.verdict-<n>.tsv), 오래된 것부터."""
+        found = self.wt_root.glob(f"{self.name}-{t.id}.verdict-*.tsv")
+        return sorted((p for p in found if p.stem.rsplit("-", 1)[-1].isdigit()), key=lambda p: int(p.stem.rsplit("-", 1)[-1]))
+
+    def recheck(self, t: T.Ticket) -> Path:
+        """이미 합친 검수 티켓을 다른 브랜치 끝에서 다시 검수한 판정(통과하면 원래 판정 자리로 옮긴다)."""
+        return self.wt_root / f"{self.name}-{t.id}.verdict.next.tsv"
+
+    def verdict_state(self, t: T.Ticket, ref: str, path: Path | None = None) -> str | None:
+        """판정 파일이 이 브랜치 끝을 판정했으면 '통과'·'실패'·'모양'(줄 모양이나 항목 글이 틀림: 다시 검수),
+        아니면 None(없거나 낡음)."""
+        path = path or self.verdict(t)
+        if not path.is_file():
+            return None
+        lines = [l for l in path.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+        head = lines[0].split("\t") if lines else []
+        if len(head) != 2 or head[0] != "commit" or out(self.repo, "rev-parse", "--verify", "-q", f"{head[1].strip()}^{{commit}}") != self.sha(ref):
+            return None
+        if len(lines) < 2 or not seal_ok(path, lines[1], self.sha(ref)):
+            return "모양"  # 봉인이 없거나 틀림: 이 지시문의 검수자가 쓴 판정이 아니다. 치우고 다시 검수
+        rows = [l.split("\t", 3) for l in lines[2:]]
+        items = [" ".join(r[1].split()) for r in rows if len(r) == 4]
+        if len(items) != len(rows) or items != [r.item for r in t.reviews or []] or \
+                any(r[2].strip() not in ("통과", "실패") for r in rows):
+            return "모양"  # 검수자가 형식을 어김: 구현 탓이 아니니 고친 시도로 세지 않고 다시 검수
+        return "통과" if all(r[2].strip() == "통과" for r in rows) else "실패"
+
+    def verifier_brief(self, t: T.Ticket, again: bool = False) -> Path:
+        """검수자 지시문. 이미 합친 티켓을 다른 브랜치 끝에서 다시 검수할 때는 이름을 따로 둔다(처음 검수 지시문의 시각과 섞이지 않게)."""
+        return self.wt_root / f"{self.name}-{t.id}.verifier{'.next' if again else ''}.md"
+
+    @staticmethod
+    def move_verdict(src: Path, dst: Path) -> list[str]:
+        """판정 파일과 그 봉인을 함께 옮기는 명령(봉인만 남으면 옛 비밀값으로 다시 쓸 틈이 생긴다)."""
+        return [f"mv {q(src)} {q(dst)}"] + ([f"mv {q(seal_path(src))} {q(seal_path(dst))}"] if seal_path(src).is_file() else [])
+
+    def redo_verify(self, t: T.Ticket, path: Path, source: str, wt: Path, why: str, again: bool = False) -> Action:
+        """검수자를 (다시) 띄우는 할 일. 모양이 틀린 판정 파일이 있으면 먼저 치운다."""
+        brief = self.verifier_brief(t, again)
+        bad = self.move_verdict(path, path.with_name(path.name.replace('.tsv', '.bad.tsv'))) \
+            if self.verdict_state(t, source, path) == "모양" else []
+        return Action(
+            "verify",
+            f"{why} 판단 몫 모델로 새 서브에이전트에게 지시문 파일 {q(brief)}만 주고 '읽고 그대로 따르라'고 해요"
+            "(구현한 implementer·fixer에게 시키지 않아요). 검수자는 읽기만 하고 판정 파일 하나만 써요",
+            bad + [f"{self.tool('prompt.py')} verifier {q(self.rel)} {t.id} --base {self.base} --branch {self.branch} "
+                   f"--source {source} --worktree {q(wt)} --out {q(path)}{self.verdicts_opt('--wt-root')} > {q(brief)}"],
+            [t.id])
+
+    def verifier_waiting(self, t: T.Ticket, path: Path, again: bool = False) -> str:
+        brief = self.verifier_brief(t, again)
+        return (f"{t.id}: 검수자를 띄웠어요(지시문 {q(brief)}). 판정 파일 {q(path)}을 기다려요. 검수자가 판정 파일 없이 "
+                f"끝났으면(BLOCKED 보고 등) 그 보고를 사람에게 넘기거나, 지시문 파일을 지우고 next.py를 다시 돌려 새 검수자를 띄워요")
+
+    def reverify(self, source: str, wt: Path) -> tuple[list[Action], list[str], list[T.Ticket], list[str]]:
+        """source 브랜치가 이미 합친 검수 티켓의 고칠 파일을 바꿨으면, 그 판정은 지금 내용을 덮지 않는다
+        (gate.py가 '다시 검수'로 막음). 합치기 전에 source 끝에서 다시 검수한다.
+        돌려줌: (검수 할 일, 기다림, 다시 검수에 실패한 티켓, 합치기 전에 돌릴 판정 옮기기 명령)."""
+        touched = set(out(self.repo, "diff", "--name-only", f"{self.branch}...{source}").splitlines())
+        acts: list[Action] = []
+        wait: list[str] = []
+        failed: list[T.Ticket] = []
+        moves: list[str] = []
+        for t in self.tickets:
+            hit = sorted(set(t.files or []) & touched)
+            if not (t.reviews and t.status in T.SATISFIED and hit) or self.verdict_state(t, source) == "통과":
+                continue
+            temp, brief = self.recheck(t), self.verifier_brief(t, again=True)
+            state = self.verdict_state(t, source, temp)
+            if state == "통과":
+                moves += self.move_verdict(temp, self.verdict(t))
+            elif state == "실패":
+                failed.append(t)
+            elif state is None and self.newer_than_tip(brief, source) and brief.stat().st_size > 0:
+                wait.append(self.verifier_waiting(t, temp, again=True))
+            else:
+                acts.append(self.redo_verify(
+                    t, temp, source, wt,
+                    f"{t.id}: {source}가 이미 합친 검수 티켓 {t.id}의 파일({', '.join(hit)})을 고쳐요. 그 판정은 고치기 전 내용이라, "
+                    f"합치기 전에 {source} 끝에서 다시 검수해요(원래 판정 파일은 그대로 두고 {q(temp)}에 써요).", again=True))
+        return acts, wait, failed, moves
+
+    def retire_verdicts(self, t: T.Ticket, old: str) -> list[str]:
+        """restart할 때 옛 브랜치의 판정 파일을 옛 브랜치 이름으로 옮겨 증거로 남긴다(새 브랜치의 시도 횟수와 섞이지 않게)."""
+        stem = f"{self.name}-{t.id}."
+        found = [p for p in [self.verdict(t)] + self.failed_verdicts(t) if p.is_file()]
+        return [c for p in found for c in self.move_verdict(p, p.with_name(f"{stem}{old.rsplit(chr(47), 1)[-1]}.{p.name[len(stem):]}"))]
+
+    def newer_than_tip(self, path: Path, ref: str) -> bool:
+        tip_time = int(out(self.repo, "log", "-1", "--format=%ct", f"refs/heads/{ref}") or 0)
+        return path.is_file() and path.stat().st_mtime >= tip_time
 
     # 브랜치
     def sha(self, ref: str) -> str:
@@ -258,6 +362,7 @@ def plan(s: State) -> dict:
     set_merged: list[str] = []
     to_merge: list[T.Ticket] = []
     to_start: list[T.Ticket] = []
+    to_verify: list[T.Ticket] = []
     for t in s.tickets:
         branch, wt = f"ticket/{s.name}-{t.id}", s.wt(t.id)
         has_wt = wt.resolve() in s.worktrees
@@ -283,9 +388,10 @@ def plan(s: State) -> dict:
                 f"(사람이 고쳐 다시 승인). 옛 구현은 바뀐 요구를 모르니 합치지 않아요. 그 worktree에서 implementer가 아직 돌고 있지 "
                 f"않은지 본 뒤 정리하고(거부되면 `git -C {q(wt)} status --short --untracked-files=all`로 보고, 다시 생기는 "
                 f"{ARTIFACTS}뿐일 때만 --force), 옛 브랜치는 이름을 바꿔 증거로 남겨요. next.py를 다시 돌리면 새로 시작(start)이 나와요",
-                ([f"git worktree remove {q(wt)}"] if has_wt else []) + [f"git branch -m {branch} {old}"], [t.id]))
+                ([f"git worktree remove {q(wt)}"] if has_wt else []) + [f"git branch -m {branch} {old}"]
+                + s.retire_verdicts(t, old), [t.id]))
         elif s.ahead(branch) and (s.ticked(branch, t) or t.id in s.done_ids):
-            to_merge.append(t)
+            (to_verify if t.reviews and s.verdict_state(t, branch) != "통과" else to_merge).append(t)
         elif not has_wt:
             old = f"{branch}-old-{s.sha(branch)[:7]}"
             actions.append(Action(
@@ -293,7 +399,7 @@ def plan(s: State) -> dict:
                 f"{t.id}: 브랜치 {branch}는 있는데 worktree가 없어요(BLOCKED를 풀었거나 정리됨). 옛 브랜치는 이름을 바꿔 "
                 f"증거로 남기고, next.py를 다시 돌리면 새로 시작(start)이 나와요. 옛 작업을 이어 가려면 대신 "
                 f"`git worktree add {q(wt)} {branch}`로 worktree를 되살리고 implementer 지시문으로 띄워요",
-                [f"git branch -m {branch} {old}"], [t.id]))
+                [f"git branch -m {branch} {old}"] + s.retire_verdicts(t, old), [t.id]))
         elif s.ahead(branch):
             waiting.append(f"{t.id}: implementer가 구현 중이에요(체크 표시 커밋 전). 보고를 기다려요. 보고가 '통과'인데 "
                            f"체크 표시가 없으면(증명한 기준 0개) `--done {t.id}`를 붙여 다시 돌려요")
@@ -316,7 +422,7 @@ def plan(s: State) -> dict:
     if front["frontier"]:
         ids = front["frontier"]
         shared = [p for p in T.overlap(s.tickets)["overlaps"] if set(p["tickets"]) & set(ids)]
-        say = ("먼저 빨간 확인을 돌려요(구현 전에는 check가 실패해야 해요). 종료 1이면 `빨강`·`면제`가 아닌 티켓(초록·막음·확인 없음)은 "
+        say = ("먼저 빨간 확인을 돌려요(구현 전에는 check가 실패해야 해요). 종료 1이면 `빨강`·`면제`·`검수만`이 아닌 티켓(초록·막음·확인 없음)은 "
                "claim 명령에서 빼고, 그 티켓 끝에 `## BLOCKED` 절(빨간 확인 결과와 사람에게 물을 질문)을 붙이고 "
                "`set-status <NN> blocked`를 해요(커밋하지 않아요. 그래야 다시 claim으로 나오지 않아요). 초록은 확인이 바뀔 동작을 못 잡거나, 옛 동작을 고정해 요구와 부딪히거나, "
                "다른 티켓이 이미 그 일을 했다는 뜻이에요. 나머지 frontier 티켓을 claimed로 바꿔 그 티켓 파일만 커밋하고, next.py를 다시 돌리면 시작 명령이 나와요")
@@ -335,6 +441,43 @@ def plan(s: State) -> dict:
             [f"git worktree add -b {branch} {q(wt)} HEAD",
              f"{s.tool('prompt.py')} implementer {q(s.rel)} {t.id} --base {s.base} --branch {s.branch} > {q(brief)}"],
             [t.id]))
+    # 3-1. 검수: 검수 항목이 있는 티켓은 implementer가 아닌 검수자가 판정한 뒤에 합친다
+    for t in to_verify:
+        branch, wt = f"ticket/{s.name}-{t.id}", s.wt(t.id)
+        verdict, brief = s.verdict(t), s.wt_root / f"{s.name}-{t.id}.verifier.md"
+        failed = s.failed_verdicts(t)
+        state = s.verdict_state(t, branch)
+        if state == "실패" and len(failed) >= 2:
+            actions.append(Action(
+                "block",
+                f"{t.id}: 검수에서 세 번 실패했어요(고친 시도 2번). 판정 파일 {q(verdict)}와 앞선 판정 "
+                f"{', '.join(q(p) for p in failed)}의 실패 항목·증거를 티켓 끝 `## BLOCKED` 절로 붙이고 BLOCKED로 바꿔요"
+                "(커밋하지 않아요). 이 티켓은 합치지 않고, 사람이 항목이나 구현을 본 뒤 풀어요",
+                [s.tickets_cmd("set-status", t.id, "blocked")], [t.id]))
+        elif state == "실패":
+            moved = verdict.with_name(f"{s.name}-{t.id}.verdict-{len(failed) + 1}.tsv")
+            impl = s.wt_root / f"{s.name}-{t.id}.implementer.md"
+            actions.append(Action(
+                "rework",
+                f"{t.id}: 검수자가 실패로 판정했어요(판정 파일 {q(verdict)}). 판정 파일을 옮겨 증거로 남기고, 실패 항목을 넣은 "
+                f"지시문을 만들어 같은 worktree {q(wt)}에서 implementer를 다시 띄워요(백그라운드). 고친 시도 {len(failed) + 1}/2",
+                s.move_verdict(verdict, moved) +
+                [f"{s.tool('prompt.py')} implementer {q(s.rel)} {t.id} --base {s.base} --branch {s.branch} --rework {q(moved)}"
+                 f"{s.verdicts_opt('--wt-root')} > {q(impl)}"],
+                [t.id]))
+        elif state is None and failed and s.newer_than_tip(failed[-1], branch):
+            waiting.append(f"{t.id}: implementer가 검수 실패 항목을 고치는 중이에요(새 커밋 전). 보고를 기다려요")
+        elif state is None and s.newer_than_tip(brief, branch) and brief.stat().st_size > 0:
+            waiting.append(s.verifier_waiting(t, verdict))
+        else:
+            why = (f"{t.id}: 판정 파일 {q(verdict)}의 줄 모양·항목 글이 티켓과 다르거나 봉인이 맞지 않아요(검수자가 형식을 어겼거나, "
+                   "이 커밋에 대해 띄운 검수자가 쓴 판정이 아님: 누가 썼는지 보고에 적어요). 고친 시도로 세지 "
+                   "않고 그 파일을 치운 뒤 새 검수자로 다시 검수해요." if state == "모양" else
+                   f"{t.id}: implementer가 끝났어요. 합치기 전에 검수자를 띄워요: 보고와 브랜치를 대조한 뒤(아래 diff, `스킬:` 줄) "
+                   "지시문을 만들어요.")
+            act = s.redo_verify(t, verdict, branch, wt, why)
+            act.commands.insert(0, f"git diff --stat {s.branch}...{branch}")
+            actions.append(act)
     # 4. merger는 하나씩(같은 폴더에서 합침). 지시문 파일이 있으면 띄운 것으로 본다(두 번 띄우지 않게)
     launched = [t for t in to_merge if s.launched(s.wt_root / f"{s.name}-{t.id}.merger.md", f"ticket/{s.name}-{t.id}")]
     if launched:
@@ -345,6 +488,18 @@ def plan(s: State) -> dict:
     elif to_merge:
         t = to_merge[0]
         brief = s.wt_root / f"{s.name}-{t.id}.merger.md"
+        acts, wait, broken, moves = s.reverify(f"ticket/{s.name}-{t.id}", s.wt(t.id))
+        if broken:
+            actions.append(Action(
+                "block",
+                f"{t.id}: 이미 합친 검수 티켓 {', '.join(b.id for b in broken)}의 파일을 고쳤는데, {t.id} 브랜치 끝에서 다시 검수했더니 "
+                f"실패했어요(판정 파일 {', '.join(q(s.recheck(b)) for b in broken)}). 그 실패 항목·증거를 {t.id} 티켓 끝 "
+                f"`## BLOCKED` 절로 붙이고 BLOCKED로 바꿔요(커밋하지 않아요). {t.id}는 합치지 않아요(합친 티켓의 판정은 그대로)",
+                [s.tickets_cmd("set-status", t.id, "blocked")], [t.id]))
+        else:
+            actions += acts
+            waiting += wait
+    if to_merge and not launched and not (broken or acts or wait):
         actions.append(Action(
             "merge",
             f"{t.id} implementer가 끝났어요. 보고와 브랜치를 대조한 뒤(아래 diff의 바뀐 파일이 보고와 같은지, {ARTIFACTS}이 "
@@ -352,10 +507,11 @@ def plan(s: State) -> dict:
             f"'안 부름'·'실패'가 없는지) "
             f"merger 지시문을 지금 만들고 바로 merger를 통합 브랜치 폴더에서 띄워요. BLOCKED 보고면 그 기록을 티켓 끝 "
             f"`## BLOCKED` 절로 붙이고(커밋하지 않음) merger는 띄우지 않아요",
-            [f"git diff --stat {s.branch}...ticket/{s.name}-{t.id}",
-             f"{s.tool('prompt.py')} merger {q(s.rel)} {t.id} --source ticket/{s.name}-{t.id} --base {s.base} "
-             f"--branch {s.branch} > {q(brief)}"],
+            [f"git diff --stat {s.branch}...ticket/{s.name}-{t.id}"] + moves +
+            [f"{s.tool('prompt.py')} merger {q(s.rel)} {t.id} --source ticket/{s.name}-{t.id} --base {s.base} "
+             f"--branch {s.branch}{s.verdicts_opt('--wt-root')} > {q(brief)}"],
             [t.id]))
+    if to_merge and not launched:
         waiting += [f"{o.id}: 끝났어요. 앞 merger가 끝난 뒤 합쳐요" for o in to_merge[1:]]
     open_ids = [t.id for t in s.tickets if t.status not in T.SATISFIED and t.status != "blocked"
                 and t.id not in front["stuck"]]
@@ -404,7 +560,7 @@ def plan(s: State) -> dict:
             f"worktree 폴더 {q(rwt)}와 지시문 {q(brief)}만 주고 '읽고 그대로 따르라'고 해요. 거짓 지적은 보고에서 지우고 이유를 적어요",
             [f"git worktree add -b {review} {q(rwt)} HEAD",
              f"{s.tool('prompt.py')} fixer {q(s.rel)} --tickets {','.join(merged)} --base {s.base} --branch {s.branch} "
-             f"--review {q(report)} > {q(brief)}"],
+             f"--review {q(report)}{s.verdicts_opt('--wt-root')} > {q(brief)}"],
             merged))
         actions.append(Action("close", "고칠 지적이 없으면(fix 대신) 이 길: 통합 관문을 다시 돌려 통과하면 done으로 닫아요",
                               close, merged))
@@ -414,6 +570,16 @@ def plan(s: State) -> dict:
                               f"(worktree 정리가 거부되면 남은 것이 다시 생기는 {ARTIFACTS}뿐일 때만 --force)",
                               close + ([f"git worktree remove {q(rwt)}"] if rwt.resolve() in s.worktrees else []), merged))
         return done("close")
+    fix_moves: list[str] = []
+    if s.ahead(review) and not s.launched(s.wt_root / f"{s.name}-fix-{rnd}.merger.md", review):
+        # 리뷰 수정이 검수 티켓의 파일을 고쳤으면, 그 내용은 아직 아무도 검수하지 않았다: 합치기 전에 다시 검수
+        acts, wait, broken, fix_moves = s.reverify(review, rwt)
+        human += [f"{t.id}: 리뷰 수정 뒤 다시 검수했더니 실패했어요(판정 파일 {q(s.recheck(t))}). 리뷰 수정을 합치지 않고 사람이 봐요"
+                  for t in broken]
+        actions += acts
+        waiting += wait
+        if broken or acts or wait:  # human에는 앞 단계의 BLOCKED 줄이 있을 수 있다: 그것만으로 멈추지 않는다
+            return done("review")
     if s.ahead(review) and s.launched(s.wt_root / f"{s.name}-fix-{rnd}.merger.md", review):
         waiting.append(f"리뷰 수정 merger를 띄웠어요(지시문 {q(s.wt_root / f'{s.name}-fix-{rnd}.merger.md')} 있음). 보고를 "
                        "기다려요. merger가 BLOCKED로 끝났으면(합친 커밋 없음) 사람에게 보고해요")
@@ -425,9 +591,9 @@ def plan(s: State) -> dict:
             f"fixer가 커밋했어요. 보고를 대조한 뒤(지적별 고침/BLOCKED, 아래 diff가 보고와 같은지, {ARTIFACTS}이 없는지, "
             "`스킬:` 줄) 리뷰 수정 merger를 지금 만들어 띄워요. "
             "fixer가 BLOCKED로 남긴 지적은 사람이 볼 일로 보고해요",
-            [f"git diff --stat {s.branch}...{review}",
-             f"{s.tool('prompt.py')} merger {q(s.rel)} --review-branch {review} --tickets {','.join(merged)} "
-             f"--base {s.base} --branch {s.branch} > {q(brief)}"],
+            [f"git diff --stat {s.branch}...{review}"] + fix_moves +
+            [f"{s.tool('prompt.py')} merger {q(s.rel)} --review-branch {review} --tickets {','.join(merged)} "
+             f"--base {s.base} --branch {s.branch}{s.verdicts_opt('--wt-root')} > {q(brief)}"],
             merged))
         return done("review")
     waiting.append(f"fixer 진행 중(브랜치 {review}에 아직 커밋 없음). 보고를 기다려요. 고친 것 없이 끝났으면 닫기: "

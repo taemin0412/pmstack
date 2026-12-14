@@ -1,12 +1,14 @@
 """implement-spec 서브에이전트 지시문을 틀(templates/)에서 만든다. 부모가 말로 쓰지 않고 이 출력을 그대로 넘긴다.
 
 사용:
-  python -I -X utf8 prompt.py implementer <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치>
+  python -I -X utf8 prompt.py implementer <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치> [--rework <검수 판정 파일>]
+  python -I -X utf8 prompt.py verifier <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치> --source <implementer 브랜치> --worktree <폴더> [--out <판정 파일>]
   python -I -X utf8 prompt.py merger <기능 폴더> <NN> --base <승인 커밋> --branch <통합 브랜치> --source <implementer 브랜치>
   python -I -X utf8 prompt.py merger <기능 폴더> --review-branch <리뷰 수정 브랜치> --tickets 01,02 --base <승인 커밋> --branch <통합 브랜치>
   python -I -X utf8 prompt.py fixer <기능 폴더> --tickets 01,02 --base <승인 커밋> --branch <통합 브랜치> --review <리뷰 보고 파일>
 
-만들기 전에 막는 것(종료 코드 2): 없는 티켓, BLOCKED 티켓, check 블록이나 고칠 파일 줄이 없는 티켓, 양식 오류,
+검수자(verifier): ```review 항목을 implementer가 아닌 눈으로 판정해 판정 파일(gate.py가 읽음)을 쓰게 한다.
+만들기 전에 막는 것(종료 코드 2): 없는 티켓, BLOCKED 티켓, check·review 블록이 모두 없거나 고칠 파일 줄이 없는 티켓, 양식 오류,
 check·smoke의 위험 명령, 없는 커밋·브랜치, implementer인데 통합 브랜치 끝에 그 티켓이 claimed로 커밋되지 않음.
 지킬 확인 파일: 모든 티켓의 check와 명세 smoke 명령에 나오는 저장소 안 파일 중, 이번 일이 고칠 파일이 아닌 것.
 """
@@ -22,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tickets as T  # noqa: E402
 from danger import danger_reason, split_command  # noqa: E402
-from gate import MERGED, decode, feature_dir, repo_root  # noqa: E402
+from gate import MERGED, decode, feature_dir, make_seal, repo_root, verdict_path, verdict_root  # noqa: E402
 
 TEMPLATES = HERE.parent / "templates"
 PLACEHOLDER = re.compile(r"\{\{(\w+)\}\}")
@@ -70,11 +72,11 @@ def usable(t: T.Ticket) -> None:
         raise PromptError(f"티켓 {t.id}은 BLOCKED예요. 사람이 풀기 전에는 띄우지 않아요")
     if t.problems:
         raise PromptError(f"티켓 {t.id} 양식 오류: " + "; ".join(t.problems))
-    if not t.checks:
-        raise PromptError(f"티켓 {t.id}에 ```check 블록이 없어요. 관문이 확인할 수 없어요")
+    if not t.checks and not t.reviews:
+        raise PromptError(f"티켓 {t.id}에 ```check·```review 블록이 없어요. 관문이 확인할 수 없어요")
     if not t.has_files_line or t.files is None:
         raise PromptError(f"티켓 {t.id}에 고칠 파일 줄이 없거나 '모름'이에요. 지킬 확인 파일을 정할 수 없어요")
-    refuse_danger([c.command for c in t.checks], f"티켓 {t.id}의 check 블록")
+    refuse_danger([c.command for c in t.checks or []], f"티켓 {t.id}의 check 블록")
 
 
 def guard_files(repo: Path, tickets: list[T.Ticket], smoke: list[str], own: set[str]) -> list[str]:
@@ -167,6 +169,38 @@ def guard_step_text(branch: str, source: str, guard: list[str]) -> str:
             "바뀐 파일 목록과 함께 BLOCKED로 보고한다.")
 
 
+def review_lines(t: T.Ticket) -> str:
+    return "\n".join(f"{n}. {r.item} => {r.evidence}" for n, r in enumerate(t.reviews or [], 1))
+
+
+def review_section(t: T.Ticket) -> str:
+    if not t.reviews:
+        return ""
+    only = "" if t.checks else (" 이 티켓은 명령 확인 없이 검수 항목만 있으니 tdd는 부르지 않고(스킬 줄에 `해당 없음`), "
+                                "위 관문 명령은 형식 검사와 검수 대기 목록만 보인다.")
+    return ("\n\n   이 티켓에는 명령으로 볼 수 없는 검수 항목(```review)이 있다. 판정은 이 일을 하지 않은 검수자 서브에이전트가 "
+            "하니, 관문은 `--no-review`로 이 항목을 '검수 대기'로만 보인다." + only + " 쓰기 전에 항목마다 지금 글이 왜 아직 "
+            "안 되는지 직접 대조해 적고(빨간 단계), 쓴 뒤 다시 하나씩 대조해 항목별로 근거(파일:줄, 명령과 출력, 출처)를 "
+            "보고에 넣는다. 네 대조로 맞은 항목이 증명하는 수용 기준도 `- [x]`로 바꿔 커밋한다(체크 표시가 있어야 부모가 끝난 줄 "
+            "안다. 검수자가 실패로 보면 다시 하기에서 고친다). 항목 글을 고치지 않는다.\n\n   ```review\n"
+            + "\n".join(f"   {r.item} => {r.evidence}" for r in t.reviews) + "\n   ```")
+
+
+def rework_section(path: Path | None, t: T.Ticket) -> str:
+    if path is None:
+        return ""
+    if not path.is_file():
+        raise PromptError(f"검수 판정 파일이 없어요: {path}")
+    rows = [l.split("\t", 3) for l in path.read_text(encoding="utf-8-sig").splitlines()[1:] if l.strip()]
+    failed = [r for r in rows if len(r) == 4 and r[2].strip() != "통과"]
+    if not failed:
+        raise PromptError(f"검수 판정 파일에 실패한 항목이 없어요: {path}")
+    lines = "\n".join(f"- {r[1]} — 검수자 증거: {r[3]}" for r in failed)
+    return (f"\n## 다시 하기 (검수 실패)\n\n이 worktree에는 이 티켓을 한 번 구현한 커밋이 있다. 검수자가 아래 항목을 실패로 봤다"
+            f"(판정 파일 {quote(path)}). 이미 한 커밋은 지우지 않고, 실패한 항목만 고쳐 새 커밋으로 남긴다. 검수자의 증거가 "
+            f"틀렸다고 생각되면 고치지 말고 그 근거와 함께 BLOCKED로 보고한다.\n\n{lines}\n")
+
+
 def build(a: argparse.Namespace) -> str:
     feature = feature_dir(a.folder).resolve()
     repo = repo_root(feature).resolve()
@@ -182,13 +216,17 @@ def build(a: argparse.Namespace) -> str:
               "skill_tdd": skill("tdd"), "skill_done_gate": skill("done-gate")}
 
     merged_now = {o.id for o in tickets if o.status in MERGED}
+    vroot = (a.wt_root or verdict_root(repo)).resolve()
+
+    def verdicts(ids: list[str]) -> str:  # 검수 항목이 있는 티켓을 관문이 볼 때 판정 파일 폴더
+        return f" --verdicts {quote(vroot)}" if any(by_id[i].reviews for i in ids if i in by_id) else ""
 
     def with_merged(ids: list[str]) -> list[str]:
         return sorted(set(ids) | merged_now, key=int)
 
     def merger_gate(ids: list[str]) -> str:
         return (f"python -I -X utf8 {gate_py} {quote(feature)} --tickets {','.join(ids)} --tagged-smoke"
-                f" --cwd {quote(repo)} --base {base}")
+                f" --cwd {quote(repo)} --base {base}" + verdicts(ids))
 
     review_mode = a.role == "merger" and a.review_branch
     if a.role == "fixer" or review_mode:
@@ -202,7 +240,9 @@ def build(a: argparse.Namespace) -> str:
             return render("fixer", {**common, "review": a.review, "tickets": ", ".join(gate_ids),
                                     "guard": quoted(guard) or "(없음)",
                                     "gate_cmd": f"python -I -X utf8 {gate_py} {feature_rel} --tickets {','.join(gate_ids)}"
-                                                f" --cwd . --base {base}"})
+                                                f" --cwd . --base {base}"
+                                                # 리뷰 수정이 검수한 글을 고치면 판정은 낡는다: 다시 검수는 합치기 전 부모(next.py verify) 몫
+                                                + (" --no-review" if any(by_id[i].reviews for i in gate_ids) else "")})
         not_merged = [i for i in picked if by_id[i].status not in MERGED]
         if not_merged:
             raise PromptError(f"리뷰 수정은 합친 티켓 위에서만 합쳐요. 아직 안 합친 티켓: {', '.join(not_merged)}")
@@ -218,7 +258,9 @@ def build(a: argparse.Namespace) -> str:
         raise PromptError(f"티켓 {ticket_id}이 없어요")
     t = by_id[ticket_id]
     usable(t)
-    if t.status != "claimed" or status_at(repo, tip, t) != "claimed":
+    if a.role == "verifier" and t.status in MERGED:
+        pass  # 리뷰 수정이 이미 합친 검수 티켓의 파일을 고쳤을 때 다시 검수
+    elif t.status != "claimed" or status_at(repo, tip, t) != "claimed":
         raise PromptError(f"티켓 {t.id}이 통합 브랜치 끝({tip})에 claimed로 커밋돼 있지 않아요. "
                           f"`set-status {t.id} claimed` 뒤 그 티켓 파일만 커밋하고 다시 만들어요")
     waiting = [d for d in t.blocked_by or [] if d not in by_id or by_id[d].status not in T.SATISFIED]
@@ -231,9 +273,26 @@ def build(a: argparse.Namespace) -> str:
     if a.role == "implementer":
         return render("implementer", {**values, "other_tickets": other_tickets(t, tickets),
                                       "check_lines": "\n".join(f"   {c.command} => {c.exit}" + (f", {c.expect}" if c.expect else "")
-                                                               for c in t.checks),
+                                                               for c in t.checks or []) or "   (없음: 검수 항목만 있는 티켓)",
+                                      "review_section": review_section(t),
+                                      "rework_section": rework_section(a.rework, t),
                                       "gate_cmd": f"python -I -X utf8 {gate_py} {feature_rel} --tickets {t.id} --no-smoke"
-                                                  f" --cwd . --base {base}"})
+                                                  + (" --no-review" if t.reviews else "") + f" --cwd . --base {base}"})
+    if a.role == "verifier":
+        if not t.reviews:
+            raise PromptError(f"티켓 {t.id}에 ```review 항목이 없어요. 검수자가 볼 것이 없어요")
+        commit = commit_of(repo, a.source, "implementer 브랜치")
+        wt = a.worktree.resolve()
+        head = git(wt, "rev-parse", "--short", "HEAD")
+        if head.returncode != 0 or decode(head.stdout).strip() != commit:
+            raise PromptError(f"검수할 폴더 {wt}의 HEAD가 {a.source} 끝({commit})이 아니에요")
+        out = (a.out or verdict_path(vroot, a.folder, t.id)).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        nonce = make_seal(out, decode(git(repo, "rev-parse", "--verify", f"{a.source}^{{commit}}").stdout).strip())
+        return render("verifier", {**values, "source": a.source, "commit": commit, "worktree": str(wt), "out": str(out),
+                                   "review_lines": review_lines(t), "seal": nonce,
+                                   "verdict_example": f"commit\\t{commit}\nseal\\t{nonce}\n" + "\n".join(
+                                       f"{n}\\t{r.item}\\t통과|실패\\t<증거 한 줄>" for n, r in enumerate(t.reviews, 1))})
     commit_of(repo, a.source, "implementer 브랜치")
     gate_ids = with_merged([t.id])
     return render("merger", {**values, "what": f"티켓 {t.id}: {t.title}", "source": a.source,
@@ -247,16 +306,23 @@ def main() -> None:
     sys.stderr.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description="implement-spec 서브에이전트 지시문 만들기", allow_abbrev=False)
     sub = p.add_subparsers(dest="role", required=True)
-    for role in ("implementer", "merger", "fixer"):
+    for role in ("implementer", "merger", "fixer", "verifier"):
         s = sub.add_parser(role, allow_abbrev=False)
         s.add_argument("folder", type=Path)
-        if role == "implementer":
+        if role in ("implementer", "verifier"):
             s.add_argument("ticket")
+        if role == "implementer":
+            s.add_argument("--rework", type=Path, help="검수 실패 뒤 다시 하기: 검수 판정 파일")
+        if role == "verifier":
+            s.add_argument("--source", required=True, help="검수할 implementer 브랜치")
+            s.add_argument("--worktree", required=True, type=Path, help="그 브랜치가 꺼내진 worktree 폴더")
+            s.add_argument("--out", type=Path, help="판정 파일(기본: 저장소 옆 <이름>.wt/<기능>-<NN>.verdict.tsv)")
         if role == "merger":
             s.add_argument("ticket", nargs="?", help="합칠 티켓 번호(리뷰 수정이면 빼고 --review-branch)")
             s.add_argument("--source", help="합칠 implementer 브랜치")
             s.add_argument("--review-branch", help="합칠 리뷰 수정 브랜치(--tickets와 함께)")
         s.add_argument("--base", required=True, help="승인 커밋")
+        s.add_argument("--wt-root", type=Path, help="검수 판정 파일 폴더(next.py의 --wt-root, 기본: 저장소 옆 <이름>.wt)")
         s.add_argument("--branch", required=True, help="통합 브랜치")
         if role in ("merger", "fixer"):
             s.add_argument("--tickets", required=role == "fixer", help="합친 티켓 번호(쉼표)")

@@ -9,6 +9,10 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "gate.py"
+sys.path.insert(0, str(TOOL.parent))
+import os as _os, tempfile as _tempfile  # noqa: E402
+_os.environ["PMSTACK_VERDICT_KEY"] = str(Path(_tempfile.gettempdir()) / "pmstack-test-verdict.key")  # 실제 열쇠를 건드리지 않음
+from gate import seal_digest  # noqa: E402
 
 OK_PY = 'import sys\nprint("OK " + " ".join(sys.argv[1:]))\n'
 COUNT_PY = 'import pathlib\np = pathlib.Path("count.txt")\np.write_text(str(int(p.read_text() or 0) + 1) if p.exists() else "1")\nprint("OK")\n'
@@ -465,6 +469,223 @@ class Gate(unittest.TestCase):
         self.assertEqual(run.returncode, 0)
         self.assertIn("판정: 통과", run.stdout)
         self.assertIn("python ok.py a", run.stdout)
+
+
+REVIEW = "\n```review\n출처가 있다 => 줄 인용\n숫자가 맞다 => 명령과 출력\n```\n"
+ITEMS = ["출처가 있다", "숫자가 맞다"]
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                          capture_output=True, text=True, check=True, encoding="utf-8").stdout.strip()
+
+
+class Review(unittest.TestCase):
+    """```review 항목: 돌리지 않고 검수자의 판정 파일을 읽는다."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "r"
+        self.feature = self.repo / ".scratch" / "feat"
+        (self.feature / "issues").mkdir(parents=True)
+        (self.repo / "ok.py").write_text(OK_PY, encoding="utf-8")
+        self.write("01-a.md", ticket("01", "merged", None, REVIEW))  # 검수만
+        self.write("02-b.md", ticket("02", "merged", ["python ok.py => 0, OK"], REVIEW))  # 명령 + 검수
+        git(self.repo, "init", "-q", "-b", "main")
+        self.head = self.commit("준비")
+        self.vroot = self.root / "r.wt"  # 기본 판정 폴더: 저장소 옆 <이름>.wt
+        self.vroot.mkdir()
+
+    def tearDown(self):
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "prune"], capture_output=True)
+        self.tmp.cleanup()
+
+    def write(self, name: str, text: str) -> None:
+        (self.feature / "issues" / name).write_text(text, encoding="utf-8")
+
+    def commit(self, message: str) -> str:
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", message)
+        return git(self.repo, "rev-parse", "--short", "HEAD")
+
+    def verdict(self, num: str, marks: list[str], commit: str | None = None, items: list[str] = ITEMS,
+                seal_for: str | None = None) -> Path:
+        """검수자처럼 판정 파일을 쓴다. 봉인은 seal_for 커밋(기본: 판정한 커밋)에 묶인 값, ""이면 봉인 없음."""
+        c = commit or self.head
+        nonce = f"nonce-{num}"
+        rows = [f"commit\t{c}"] + ([f"seal\t{nonce}"] if seal_for != "" else []) + \
+            [f"{i}\t{it}\t{m}\t증거 {i}" for i, (it, m) in enumerate(zip(items, marks), 1)]
+        path = self.vroot / f"feat-{num}.verdict.tsv"
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        if seal_for != "":
+            full = git(self.repo, "rev-parse", f"{seal_for or c}^{{commit}}")
+            path.with_name(path.name + ".seal").write_text(seal_digest(nonce, full) + "\n", encoding="utf-8")
+        return path
+
+    def gate(self, *args: str, feature: Path | None = None):
+        run = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(feature or self.feature), "--json", *args],
+                             capture_output=True, text=True, encoding="utf-8")
+        return run.returncode, (json.loads(run.stdout) if run.stdout.strip().startswith("{") else None), run
+
+    def test_missing_verdict_is_blocked(self):
+        code, data, run = self.gate()
+        self.assertEqual(code, 2, run.stdout)
+        self.assertIn("검수 결과가 없어요", data["skipped"]["01"])
+
+    def test_passing_verdicts_pass(self):
+        self.verdict("01", ["통과", "통과"])
+        self.verdict("02", ["통과", "통과"])
+        code, data, run = self.gate("--base", self.head)
+        self.assertEqual(code, 0, run.stdout)
+        reviews = [r for r in data["results"] if r["kind"] == "review"]
+        self.assertEqual([(r["tickets"], r["command"], r["output"]) for r in reviews],
+                         [(["01"], "출처가 있다", "증거 1"), (["01"], "숫자가 맞다", "증거 2"),
+                          (["02"], "출처가 있다", "증거 1"), (["02"], "숫자가 맞다", "증거 2")])
+        self.assertTrue(any(r["kind"] == "check" for r in data["results"]))
+        text = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(self.feature)], capture_output=True,
+                              text=True, encoding="utf-8").stdout
+        self.assertIn("통과 [01] 검수: 출처가 있다 — 증거: 증거 1", text)
+
+    def test_failed_item_fails(self):
+        self.verdict("01", ["통과", "실패"])
+        self.verdict("02", ["통과", "통과"])
+        code, data, run = self.gate()
+        self.assertEqual(code, 1, run.stdout)
+        self.assertEqual(data["verdict"], "실패")
+
+    def test_verdict_without_matching_seal_is_blocked(self):
+        self.verdict("01", ["통과", "통과"], seal_for="")  # 봉인 줄 없음: 검수자 지시문 없이 쓴 판정
+        self.verdict("02", ["통과", "통과"])
+        code, data, _ = self.gate("--no-smoke")
+        self.assertEqual(code, 2)
+        self.assertIn("봉인", data["skipped"]["01"])
+        old = self.head
+        (self.repo / "x.py").write_text("새 구현", encoding="utf-8")
+        new = self.commit("새 구현")
+        self.verdict("01", ["통과", "통과"], commit=new, seal_for=old)  # 옛 커밋의 비밀값으로 새 커밋 판정을 씀
+        self.verdict("02", ["통과", "통과"], commit=new)
+        code, data, _ = self.gate("--no-smoke")
+        self.assertEqual(code, 2)
+        self.assertIn("봉인", data["skipped"]["01"])
+
+    def test_seal_made_without_key_is_blocked(self):
+        import hashlib
+        path = self.verdict("01", ["통과", "통과"])
+        full = git(self.repo, "rev-parse", f"{self.head}^{{commit}}")
+        path.with_name(path.name + ".seal").write_text(  # 열쇠 없이 계산 방법만 따라 만든 봉인
+            hashlib.sha256(f"nonce-01\t{full}".encode("utf-8")).hexdigest(), encoding="utf-8")
+        self.verdict("02", ["통과", "통과"])
+        code, data, _ = self.gate("--no-smoke")
+        self.assertEqual(code, 2)
+        self.assertIn("봉인", data["skipped"]["01"])
+
+    def test_review_ticket_with_unknown_files_is_blocked(self):
+        self.write("01-a.md", ticket("01", "merged", None, REVIEW).replace("**고칠 파일:** x.py", "**고칠 파일:** 모름"))
+        self.commit("01 고칠 파일 모름")
+        self.head = git(self.repo, "rev-parse", "--short", "HEAD")
+        self.verdict("01", ["통과", "통과"])
+        self.verdict("02", ["통과", "통과"])
+        code, data, _ = self.gate("--no-smoke")
+        self.assertEqual(code, 2)
+        self.assertIn("모름", data["skipped"]["01"])
+
+    def test_verdict_for_other_items_or_unmerged_commit_is_blocked(self):
+        self.verdict("01", ["통과", "통과"], items=["출처가 있다", "다른 항목"])
+        self.verdict("02", ["통과", "통과"])
+        code, data, _ = self.gate()
+        self.assertEqual(code, 2)
+        self.assertIn("항목이 지금 티켓", data["skipped"]["01"])
+        git(self.repo, "checkout", "-q", "-b", "side")
+        (self.repo / "note.txt").write_text("x", encoding="utf-8")
+        side = self.commit("곁가지")
+        git(self.repo, "checkout", "-q", "main")
+        self.verdict("01", ["통과", "통과"], commit=side)
+        code, data, _ = self.gate()
+        self.assertEqual(code, 2)
+        self.assertIn("검수 뒤 브랜치가 바뀜", data["skipped"]["01"])
+
+    def test_no_review_shows_pending_only(self):
+        code, data, run = self.gate("--no-review", "--no-smoke")
+        self.assertEqual(code, 0, run.stdout)
+        self.assertEqual(data["verdict"], "통과")
+        self.assertEqual(len(data["review_pending"]), 4)
+        self.assertFalse(any(r["kind"] == "review" for r in data["results"]))
+        code, data, run = self.gate("--no-review", "--tickets", "01")  # 검수만인 티켓도 BLOCKED가 아니라 대기
+        self.assertEqual(code, 0, run.stdout)
+        self.assertIn("검수 대기 [01] 출처가 있다 => 줄 인용",
+                      subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(self.feature), "--no-review", "--tickets", "01"],
+                                     capture_output=True, text=True, encoding="utf-8").stdout)
+
+    def test_changed_review_items_after_base_are_blocked(self):
+        self.write("01-a.md", ticket("01", "merged", None, REVIEW.replace("줄 인용", "아무 말")))
+        self.commit("검수 항목 약화")
+        self.verdict("01", ["통과", "통과"])
+        self.verdict("02", ["통과", "통과"])
+        code, data, _ = self.gate("--base", self.head)
+        self.assertEqual(code, 2)
+        self.assertIn("검수 항목(```review)이 기준 커밋", data["skipped"]["01"])
+
+    def test_verdict_of_branch_being_merged_counts(self):
+        git(self.repo, "checkout", "-q", "-b", "ticket")
+        (self.repo / "doc.md").write_text("x", encoding="utf-8")
+        tip = self.commit("문서")
+        git(self.repo, "checkout", "-q", "main")
+        self.verdict("01", ["통과", "통과"], commit=tip)
+        self.verdict("02", ["통과", "통과"])
+        code, data, _ = self.gate("--no-smoke")
+        self.assertEqual(code, 2)  # 아직 합치지 않았으면 낡은 판정
+        git(self.repo, "merge", "--no-commit", "--no-ff", "ticket")  # merger처럼 커밋 전에 관문
+        code, data, run = self.gate("--no-smoke")
+        self.assertEqual(code, 0, run.stdout)
+        git(self.repo, "merge", "--abort")
+
+    def test_change_after_verdict_needs_new_verdict(self):
+        self.write("01-a.md", ticket("01", "merged", None, REVIEW).replace("**고칠 파일:** x.py", "**고칠 파일:** doc.md"))
+        (self.repo / "doc.md").write_text("검수한 글", encoding="utf-8")
+        checked = self.commit("문서")
+        self.verdict("01", ["통과", "통과"], commit=checked)
+        self.verdict("02", ["통과", "통과"], commit=checked)
+        self.assertEqual(self.gate("--no-smoke")[0], 0)
+        (self.repo / "x.py").write_text("다른 파일", encoding="utf-8")  # 02의 파일(x.py)만 바뀜: 01 판정은 그대로
+        self.commit("코드")
+        code, data, _ = self.gate("--no-smoke")
+        self.assertEqual(code, 2)
+        self.assertNotIn("01", data["skipped"])
+        self.assertIn("다시 검수", data["skipped"]["02"])
+        (self.repo / "doc.md").write_text("리뷰 수정이 고친 글", encoding="utf-8")
+        fixed = self.commit("리뷰 수정")
+        code, data, _ = self.gate("--no-smoke")
+        self.assertIn(fixed, data["skipped"]["01"])
+        self.verdict("01", ["통과", "통과"], commit=fixed)  # 다시 검수하면 통과(그 판정이 앞의 커밋을 모두 덮음)
+        self.verdict("02", ["통과", "통과"], commit=fixed)
+        self.assertEqual(self.gate("--no-smoke")[0], 0)
+
+    def test_other_ticket_verdict_does_not_cover_my_file(self):
+        self.write("01-a.md", ticket("01", "merged", None, REVIEW).replace("**고칠 파일:** x.py", "**고칠 파일:** doc.md"))
+        (self.repo / "doc.md").write_text("01이 검수받은 글", encoding="utf-8")
+        first = self.commit("01")
+        self.verdict("01", ["통과", "통과"], commit=first)
+        (self.repo / "doc.md").write_text("02가 바꾼 글", encoding="utf-8")
+        later = self.commit("02가 01의 글을 고침")
+        self.verdict("02", ["통과", "통과"], commit=later)  # 02의 판정은 01의 항목을 보지 않았다
+        code, data, _ = self.gate("--no-smoke")
+        self.assertEqual(code, 2)
+        self.assertIn(later, data["skipped"]["01"])
+
+    def test_red_accepts_review_only_ticket(self):
+        self.write("03-c.md", ticket("03", "ready-for-agent", None, REVIEW))
+        code, data, run = self.gate("--red", "--tickets", "03")
+        self.assertEqual(code, 0, run.stdout)
+        self.assertEqual(data["red"], {"03": "검수만"})
+
+    def test_default_verdict_folder_from_linked_worktree(self):
+        wt = self.root / "r.wt" / "feat-01"
+        git(self.repo, "worktree", "add", "-q", "-b", "w", str(wt), "HEAD")
+        self.verdict("01", ["통과", "통과"])
+        code, data, run = self.gate("--tickets", "01", feature=wt / ".scratch" / "feat")
+        self.assertEqual(code, 0, run.stdout + run.stderr)
+        self.assertEqual(data["cwd"], str(wt.resolve()))
 
 
 if __name__ == "__main__":

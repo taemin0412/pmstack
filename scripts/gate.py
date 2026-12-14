@@ -16,11 +16,21 @@
 --red의 종료 코드: 모든 티켓이 빨강·면제면 0, 아니면 1, 입력 오류 2.
 --reapprove <번호>(--red·--witness와 함께): 사람이 다시 승인하려고 고치는 BLOCKED 티켓을 BLOCKED가 아닌 것처럼 본다
   (그 티켓의 BLOCKED 절은 사람이 승인한 뒤 지운다). 이름을 준 티켓만이고, BLOCKED가 아닌 티켓을 주면 입력 오류다.
+티켓의 ```review 항목(명령으로 볼 수 없는 검수)은 돌리지 않고, 검수자 서브에이전트가 쓴 판정 파일
+  <판정 폴더>/<기능>-<NN>.verdict.tsv를 읽는다(판정 폴더 기본: 저장소 옆 <저장소 이름>.wt, --verdicts로 바꿈).
+  첫 줄 `commit<탭><해시>`, 그다음 항목마다 `<번호><탭><항목><탭><통과|실패><탭><증거>`. 항목이 지금 티켓과 같고,
+  둘째 줄 `seal<탭><값>`이 판정 파일 옆 .seal(검수자 지시문을 만들 때 쓴 해시)과 맞고,
+  그 커밋이 지금 HEAD(merge --no-commit 중이면 MERGE_HEAD)에 들어 있고, 그 뒤 그 티켓의 고칠 파일을 바꾼 커밋(합치기 커밋 제외)이
+  없고, 모두 통과여야 통과다. 파일이 없거나 낡았으면 BLOCKED(검수자를 띄울 일).
+  --no-review: review 항목을 판정에 넣지 않고 "검수 대기"로만 보인다(implementer가 자기 worktree에서 쓴다).
 판정과 종료 코드: 통과 0 / 실패 1 / BLOCKED 2 (위험 명령, BLOCKED 티켓, 확인 없음, 입력 오류 → 사람이 볼 일).
 """
 
 import argparse
+import hashlib
+import hmac
 import itertools
+import secrets
 import json
 import locale
 import os
@@ -45,7 +55,7 @@ SMOKE_TAG = re.compile(r"@(?P<ids>\d+(?:\s*,\s*\d+)*)\s+(?P<command>\S.*)")
 
 @dataclass
 class Result:
-    kind: str  # check | smoke
+    kind: str  # check | smoke | review(command=검수 항목, expect=증거 모양, output=검수자의 증거)
     command: str
     exit_expected: int
     expect: str | None
@@ -157,6 +167,106 @@ def at_base(base: str, path: Path) -> str | None:
     return decode(run.stdout).lstrip("\ufeff") if run.returncode == 0 else None
 
 
+def review_list(text: str | None) -> list[tuple]:
+    if text is None:
+        return []
+    return [(r.item, r.evidence) for r in T.parse_reviews(T.Doc(text).bodies("review"), [])]
+
+
+def verdict_root(where: Path) -> Path:
+    """검수 판정 파일을 두는 곳: 본 저장소(worktree면 그 원본) 옆 <이름>.wt."""
+    run = subprocess.run(["git", "-C", str(where), "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True)
+    common = Path(decode(run.stdout).strip()) if run.returncode == 0 else where / ".git"
+    main = common.parent if common.name == ".git" else where
+    return main.parent / f"{main.name}.wt"
+
+
+def verdict_path(root: Path, folder: Path, tid: str) -> Path:
+    return root / f"{feature_dir(folder).resolve().name}-{tid}.verdict.tsv"
+
+
+def git_tips(where: Path) -> list[str]:
+    """지금 판정할 내용의 끝: HEAD, 그리고 merger가 `git merge --no-commit` 뒤(커밋 전)라면 합치는 중인 MERGE_HEAD."""
+    merging = subprocess.run(["git", "-C", str(where), "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True)
+    return ["HEAD"] + (["MERGE_HEAD"] if merging.returncode == 0 else [])
+
+
+def unreviewed_changes(where: Path, files: list[str], verified: str) -> list[str]:
+    """검수한 커밋 뒤에 이 파일들을 바꾼 커밋(합치기 커밋 제외). 비어 있어야 판정이 지금 내용을 덮는다.
+    판정은 자기 커밋까지만 덮는다: 다른 티켓·리뷰 수정이 이 파일을 고치면 next.py가 합치기 전에 다시 검수한다.
+    합치기 커밋(충돌 해결)은 리뷰 단계가 본다."""
+    run = subprocess.run(["git", "-C", str(where), "rev-list", "--no-merges", "--abbrev-commit", *git_tips(where),
+                          f"^{verified}", "--", *files], capture_output=True)
+    return decode(run.stdout).split() if run.returncode == 0 else ["(git rev-list 실패)"]
+
+
+def seal_path(verdict: Path) -> Path:
+    """판정 파일 옆의 봉인 파일: 검수자 지시문을 만들 때 남긴 (비밀값, 커밋)의 해시."""
+    return verdict.with_name(verdict.name + ".seal")
+
+
+def seal_key() -> bytes:
+    """봉인 열쇠: 작업 폴더 밖(기본 ~/.pmstack/verdict.key, 환경변수 PMSTACK_VERDICT_KEY로 바꿈). 처음 쓸 때 무작위로 만든다.
+    어떤 지시문에도 이 경로를 넣지 않는다. 같은 PC에서 일부러 찾아 읽는 에이전트까지 막지는 못한다(지시를 따르다 스스로
+    통과를 적는 일, 옛 값을 다시 쓰는 일을 막는다)."""
+    path = Path(os.environ.get("PMSTACK_VERDICT_KEY") or Path.home() / ".pmstack" / "verdict.key")
+    if not path.is_file():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(secrets.token_hex(32), encoding="utf-8")
+    return path.read_text(encoding="utf-8").strip().encode("utf-8")
+
+
+def seal_digest(nonce: str, full_commit: str) -> str:
+    return hmac.new(seal_key(), f"{nonce}\t{full_commit}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def make_seal(verdict: Path, full_commit: str) -> str:
+    """새 비밀값을 만들어 (비밀값, 커밋)의 열쇠 서명을 봉인 파일에 쓰고 비밀값을 돌려준다(검수자 지시문에만 넣는다).
+    implementer·fixer는 검수 전에 끝나 이 값을 볼 수 없고, 열쇠가 없으면 맞는 봉인을 만들 수 없고, 서명이 커밋에 묶여
+    옛 값으로 새 커밋의 판정을 쓸 수 없다."""
+    nonce = secrets.token_hex(16)
+    seal_path(verdict).write_text(seal_digest(nonce, full_commit) + "\n", encoding="utf-8")
+    return nonce
+
+
+def seal_ok(verdict: Path, line: str, full_commit: str) -> bool:
+    """판정 파일 둘째 줄 `seal<탭><비밀값>`이 봉인 파일과 맞는지."""
+    head = line.split("\t")
+    seal = seal_path(verdict)
+    return (len(head) == 2 and head[0] == "seal" and seal.is_file()
+            and hmac.compare_digest(seal.read_text(encoding="utf-8").strip(), seal_digest(head[1].strip(), full_commit)))
+
+
+def read_verdict(path: Path, t: T.Ticket, where: Path) -> tuple[list[Result], str | None, str | None]:
+    """검수 판정 파일을 읽어 (항목별 결과, 쓸 수 없는 이유, 검수한 커밋)."""
+    if not path.is_file():
+        return [], f"검수 결과가 없어요({path}). 검수자 서브에이전트를 띄워 판정을 받아요", None
+    lines = [l for l in path.read_text(encoding="utf-8-sig").splitlines() if l.strip()]
+    head = lines[0].split("\t") if lines else []
+    if len(head) != 2 or head[0] != "commit" or not head[1].strip():
+        return [], f"검수 결과 파일 첫 줄이 `commit<탭><해시>`가 아니에요({path})", None
+    commit = head[1].strip()
+    if not any(subprocess.run(["git", "-C", str(where), "merge-base", "--is-ancestor", commit, tip], capture_output=True).returncode == 0
+               for tip in git_tips(where)):
+        return [], f"검수한 커밋 {commit}이 지금 HEAD(합치는 중이면 MERGE_HEAD 포함)에 없어요(검수 뒤 브랜치가 바뀜). 다시 검수해요", None
+    full = decode(subprocess.run(["git", "-C", str(where), "rev-parse", "--verify", "-q", f"{commit}^{{commit}}"],
+                                 capture_output=True).stdout).strip()
+    if len(lines) < 2 or not seal_ok(path, lines[1], full):
+        return [], (f"검수 결과 파일의 봉인(둘째 줄 `seal<탭><값>`)이 없거나 {seal_path(path).name}와 맞지 않아요: 이 커밋에 대해 "
+                    "prompt.py verifier 지시문으로 띄운 검수자가 쓴 판정이 아니에요. 검수자를 다시 띄워요"), None
+    rows = [l.split("\t", 3) for l in lines[2:]]
+    if any(len(r) != 4 for r in rows):
+        return [], f"검수 결과 줄 모양이 `<번호><탭><항목><탭><통과|실패><탭><증거>`가 아니에요({path})", None
+    items = [" ".join(r[1].split()) for r in rows]
+    if items != [r.item for r in t.reviews or []]:
+        return [], f"검수 결과의 항목이 지금 티켓의 review 항목과 달라요({path}). 다시 검수해요", None
+    bad = [r[2].strip() for r in rows if r[2].strip() not in ("통과", "실패")]
+    if bad:
+        return [], f"검수 판정은 `통과`나 `실패`만 써요: {', '.join(bad)}", None
+    return [Result("review", rv.item, 0, rv.evidence, [t.id], exit=0, passed=r[2].strip() == "통과", output=r[3].strip())
+            for rv, r in zip(t.reviews, rows)], None, commit
+
+
 def check_list(text: str | None, info: str) -> list[tuple]:
     """글에서 ```<info> 블록의 확인 줄을 (명령, 종료 코드, 글자)로 모은다."""
     if text is None:
@@ -183,8 +293,10 @@ def reapproved(tickets: list[T.Ticket], ids: set[str], picked: list[str] | None 
 
 
 def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float,
-         base: str | None = None, tagged_only: bool = False, reapprove: set[str] = frozenset()) -> dict:
-    """base가 있으면, 확인 방법(```check, 명세의 ```smoke)이 그 커밋 때와 다를 때 돌리지 않고 BLOCKED."""
+         base: str | None = None, tagged_only: bool = False, reapprove: set[str] = frozenset(),
+         review: bool = True, verdicts: Path | None = None) -> dict:
+    """base가 있으면, 확인 방법(```check·```review, 명세의 ```smoke)이 그 커밋 때와 다를 때 돌리지 않고 BLOCKED.
+    review가 거짓이면 review 항목은 판정에 넣지 않고 검수 대기로만 보인다."""
     if base:
         verify_base(base, folder)
     tickets = T.load(folder)
@@ -198,6 +310,11 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
         chosen = [t for t in tickets if t.status in MERGED]
     skipped: dict[str, str] = {}
     results: dict[tuple, Result] = {}
+    reviewed: list[Result] = []
+    verified: dict[str, str] = {}  # 검수 티켓 → 검수한 커밋
+    pending: list[dict] = []
+    where = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
+    root = verdicts or verdict_root(where)
     if base:  # 기준 커밋에 있던 티켓을 지우면 관문에서 조용히 빠지지 않게
         issues = T.issues_dir(folder)
         listed = subprocess.run(["git", "-C", str(issues), "ls-tree", "--name-only", base, "./"], capture_output=True)
@@ -212,18 +329,30 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
         if t.problems:
             skipped[t.id] = "티켓 양식 오류: " + "; ".join(t.problems)
             continue
-        if not t.checks:
-            skipped[t.id] = "```check 블록이 없어 확인할 수 없음"
+        if not t.checks and not t.reviews:
+            skipped[t.id] = "```check·```review 블록이 없어 확인할 수 없음"
             continue
         if base:
             old = at_base(base, Path(t.path))
             if old is None:
                 skipped[t.id] = f"기준 커밋 {base}에 없는 티켓이라 확인 방법을 믿을 수 없음"
                 continue
-            if check_list(old, "check") != [(c.command, c.exit, c.expect) for c in t.checks]:
+            if check_list(old, "check") != [(c.command, c.exit, c.expect) for c in t.checks or []]:
                 skipped[t.id] = f"확인 방법(```check)이 기준 커밋 {base} 때와 달라요. 사람이 승인했는지 봐야 해요"
                 continue
-        for c in t.checks:
+            if review_list(old) != [(r.item, r.evidence) for r in t.reviews or []]:
+                skipped[t.id] = f"검수 항목(```review)이 기준 커밋 {base} 때와 달라요. 사람이 승인했는지 봐야 해요"
+                continue
+        if t.reviews and not review:
+            pending += [{"ticket": t.id, "item": r.item, "evidence": r.evidence} for r in t.reviews]
+        elif t.reviews:
+            got, why, commit = read_verdict(verdict_path(root, folder, t.id), t, where)
+            if why:
+                skipped[t.id] = why
+                continue
+            reviewed += got
+            verified[t.id] = commit
+        for c in t.checks or []:
             key = ("check", c.command, c.exit, c.expect)
             results.setdefault(key, Result("check", c.command, c.exit, c.expect)).tickets.append(t.id)
     if not chosen:
@@ -236,18 +365,29 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
             skipped["smoke"] = f"명세의 ```smoke 블록이 기준 커밋 {base} 때와 달라요. 사람이 승인했는지 봐야 해요"
             smoke = False
     smoke_runs, smoke_waiting = smoke_results(feature_dir(folder), merged, set(by_id), tagged_only) if smoke else ([], [])
+    for tid in list(verified):  # 검수 뒤 그 티켓의 파일을 바꾼 커밋(리뷰 수정 등)이 있으면 판정이 지금 내용을 덮지 않는다
+        files = by_id[tid].files or []
+        if not files:
+            skipped[tid] = "고칠 파일이 `모름`이라 검수 뒤 내용이 바뀌었는지 볼 수 없어요. 티켓에 고칠 파일을 적어 다시 승인받아요"
+            reviewed = [r for r in reviewed if tid not in r.tickets]
+            continue
+        later = unreviewed_changes(where, files, verified[tid])
+        if later:
+            skipped[tid] = (f"검수한 커밋 {verified[tid]} 뒤에 {', '.join(files)}를 바꾼 커밋이 있어요({', '.join(later[:5])}). "
+                            "그 내용을 다시 검수해요")
+            reviewed = [r for r in reviewed if tid not in r.tickets]
     ordered = list(results.values()) + smoke_runs
-    where = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
     for r in ordered:
         run(r, where, timeout)
-    if skipped or any(r.refused for r in ordered) or not ordered:
+    ordered += reviewed
+    if skipped or any(r.refused for r in ordered) or not (ordered or pending):
         verdict = "BLOCKED"
     elif all(r.passed for r in ordered):
         verdict = "통과"
     else:
         verdict = "실패"
     return {"verdict": verdict, "cwd": str(where), "tickets": [t.id for t in chosen], "skipped": skipped, "smoke_skipped": smoke_waiting,
-            "results": [asdict(r) for r in ordered]}
+            "results": [asdict(r) for r in ordered], "review_pending": pending}
 
 
 RED_WAIVER = re.compile(r"^(?:\*\*)?빨간 확인:(?:\*\*)?[ \t]*필요 없음[^\r\n]*\r?$", re.M)
@@ -278,7 +418,7 @@ def red(folder: Path, picked: list[str] | None, cwd: Path | None, timeout: float
             states[t.id] = "양식 오류"
             continue
         if not t.checks:
-            states[t.id] = "확인 없음"
+            states[t.id] = "검수만" if t.reviews else "확인 없음"
             continue
         if T.Doc(Path(t.path).read_text(encoding="utf-8-sig")).outside(RED_WAIVER):
             states[t.id] = "면제"
@@ -291,7 +431,7 @@ def red(folder: Path, picked: list[str] | None, cwd: Path | None, timeout: float
         if states[t.id] == "빨강" and any(r.passed for r in runs):
             hint.append(t.id)
         ordered += runs
-    verdict = "빨강" if set(states.values()) <= {"빨강", "면제"} else "사람이 볼 티켓 있음"
+    verdict = "빨강" if set(states.values()) <= {"빨강", "면제", "검수만"} else "사람이 볼 티켓 있음"
     return {"mode": "red", "verdict": verdict, "cwd": str(where), "red": states, "witness_hint": hint,
             "results": [asdict(r) for r in ordered]}
 
@@ -359,7 +499,7 @@ def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cw
                 raise GateError(f"미리보기용 복사본을 만들지 못했어요: {e}")
             for r in shows:
                 run(r, look, timeout, head=6000)
-        data = gate(copy / folder_rel, picked, smoke, copy, timeout, reapprove=reapprove)
+        data = gate(copy / folder_rel, picked, smoke, copy, timeout, reapprove=reapprove, review=False)
         data["previews"] = [{"command": r.command, "exit": r.exit, "refused": r.refused, "output": r.output} for r in shows]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -389,6 +529,9 @@ def red_report(data: dict) -> str:
             lines.append(f"BLOCKED [{tid}] 사람이 풀기 전에는 보지 않아요")
         elif state == "확인 없음":
             lines.append(f"확인 없음 [{tid}] ```check 블록이 없어요. 티켓에 확인 명령을 적어야 해요")
+        elif state == "검수만":
+            lines.append(f"검수만 [{tid}] 명령 확인 없이 ```review 항목만 있어요. 구현 뒤 검수자가 판정해요"
+                         "(승인 때 항목이 지금 글로 이미 참인지 사람이 함께 봐요)")
         elif state == "면제":
             lines.append(f"면제 [{tid}] `빨간 확인: 필요 없음` 줄이 있어요")
         else:
@@ -410,6 +553,9 @@ def text_report(data: dict) -> str:
         lines.insert(0, f"증인 검사: {data['witness']['from']}의 시험 구현 {len(data['witness']['files'])}개"
                         f"({', '.join(data['witness']['files'])})를 덮어쓴 복사본에서 돌렸어요")
     for r in data["results"]:
+        if r["kind"] == "review":
+            lines.append(f"{'통과' if r['passed'] else '실패'} [{','.join(r['tickets'])}] 검수: {r['command']} — 증거: {r['output']}")
+            continue
         mark = "막음" if r["refused"] else ("통과" if r["passed"] else "실패")
         who = f"[{','.join(r['tickets'])}]" if r["tickets"] else "[smoke]"
         lines.append(f"{mark} {who} {r['command']} → 종료 {r['exit']} (기대 {r['exit_expected']}"
@@ -421,7 +567,11 @@ def text_report(data: dict) -> str:
         lines.append(f"건너뜀 {tid}: {why}")
     for line in data["smoke_skipped"]:
         lines.append(f"smoke 기다림(티켓이 아직 안 합쳐짐): {line}")
-    if not data["results"]:
+    for pd in data.get("review_pending", []):
+        lines.append(f"검수 대기 [{pd['ticket']}] {pd['item']} => {pd['evidence']}")
+    if data.get("review_pending"):
+        lines.append("    ↑ 검수 항목은 이 관문이 판정하지 않아요. 구현한 쪽은 하나씩 직접 대조해 보고에 적고, 판정은 검수자가 해요")
+    if not data["results"] and not data.get("review_pending"):
         lines.append("돌릴 확인이 없어요")
     for pv in data.get("previews", []):
         state = "막음" if pv["refused"] else "실행 못 함" if pv["exit"] is None else f"종료 {pv['exit']}"
@@ -455,6 +605,8 @@ def main() -> None:
                    help="--witness와 함께: 시험 구현 복사본에서 이 명령을 돌려 출력을 보여 줌(판정과 무관, 여러 번 가능)")
     p.add_argument("--reapprove", metavar="번호",
                    help="--red·--witness와 함께: 다시 승인하려고 고친 BLOCKED 티켓(쉼표)을 BLOCKED가 아닌 것처럼 봄")
+    p.add_argument("--no-review", action="store_true", help="```review 항목을 판정에 넣지 않고 검수 대기로만 보임(implementer 관문)")
+    p.add_argument("--verdicts", type=Path, metavar="폴더", help="검수 판정 파일 폴더(기본: 저장소 옆 <이름>.wt)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
     picked = [T.norm_id(x) for x in a.tickets.split(",") if x.strip()] if a.tickets else None
@@ -482,7 +634,8 @@ def main() -> None:
         if a.witness:
             data = witness(a.folder, a.witness, picked, not a.no_smoke, a.cwd, a.timeout, a.preview, again)
         else:
-            data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke)
+            data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke,
+                        review=not a.no_review, verdicts=a.verdicts)
     except (GateError, SystemExit) as e:  # 입력·확인 방법 고장은 사람이 볼 일(BLOCKED)
         if isinstance(e, SystemExit) and not isinstance(e.code, str):
             raise

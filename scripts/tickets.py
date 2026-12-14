@@ -16,6 +16,10 @@
   ```check
   python check_sample.py => 0, OK        한 줄에 명령 하나: <명령> => <종료 코드>[, <출력에 있어야 할 글자>]
   ```
+  ```review
+  모든 숫자 주장 옆에 출처가 있다 => 주장과 출처를 줄 번호로 인용    명령으로 볼 수 없는 검수 항목: <항목> => <증거 모양>
+  ```
+  review 항목은 구현한 쪽이 아닌 검수자 서브에이전트가 판정한다(gate.py가 그 판정 파일을 읽는다).
 """
 
 import argparse
@@ -53,6 +57,12 @@ class Check:
 
 
 @dataclass
+class Review:
+    item: str  # 검수할 것
+    evidence: str  # 판정에 붙일 증거의 모양
+
+
+@dataclass
 class Ticket:
     id: str
     title: str
@@ -63,6 +73,7 @@ class Ticket:
     has_files_line: bool
     checks: list[Check] | None
     problems: list[str] = field(default_factory=list)
+    reviews: list[Review] | None = None
 
 
 class Doc:
@@ -76,8 +87,11 @@ class Doc:
         return [m for m in pattern.finditer(self.text)
                 if not any(f.start() <= m.start() < f.end() for f in self.fences)]
 
+    def bodies(self, info: str) -> list[str]:
+        return [f.group("body") for f in self.fences if f.group("info").strip() == info]
+
     def check_bodies(self) -> list[str]:
-        return [f.group("body") for f in self.fences if f.group("info").strip() == "check"]
+        return self.bodies("check")
 
 
 def normalize_path(text: str) -> str:
@@ -126,6 +140,24 @@ def parse_checks(bodies: list[str], problems: list[str]) -> list[Check]:
     return checks
 
 
+def parse_reviews(bodies: list[str], problems: list[str]) -> list[Review]:
+    reviews = []
+    for body in bodies:
+        for line in body.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            item, sep, evidence = line.rpartition(" => ")
+            if not sep or not item.strip() or not evidence.strip():
+                problems.append(f"review 줄 모양이 틀려요(`<검수 항목> => <증거 모양>`): {line}")
+                continue
+            if "\t" in item:
+                problems.append(f"review 항목에 탭을 쓰지 않아요: {line}")
+                continue
+            reviews.append(Review(" ".join(item.split()), evidence.strip()))
+    return reviews
+
+
 def read_ticket(path: Path) -> Ticket:
     doc = Doc(path.read_text(encoding="utf-8-sig"))
     fields: dict[str, str] = {}
@@ -138,6 +170,7 @@ def read_ticket(path: Path) -> Ticket:
     if doc.outside(BLOCKED_SECTION):
         status = "blocked"
     bodies = doc.check_bodies()
+    review_bodies = doc.bodies("review")
     return Ticket(
         id=norm_id(TICKET_FILE.fullmatch(path.name).group("id")),
         title=title,
@@ -148,6 +181,7 @@ def read_ticket(path: Path) -> Ticket:
         has_files_line="고칠 파일" in fields,
         checks=parse_checks(bodies, problems) if bodies else None,
         problems=problems,
+        reviews=parse_reviews(review_bodies, problems) if review_bodies else None,
     )
 
 
@@ -269,8 +303,10 @@ def check(tickets: list[Ticket]) -> tuple[list[str], list[str]]:
         if t.status not in SATISFIED:
             if not t.has_files_line:
                 warnings.append(f"{where}: 고칠 파일 줄이 없어요(겹침을 알 수 없어요)")
-            if t.checks is None:
-                warnings.append(f"{where}: ```check 블록이 없어요(관문이 명령을 모아 돌릴 수 없어요)")
+            if t.reviews and not t.files:
+                errors.append(f"{where}: ```review 항목이 있으면 고칠 파일을 적어야 해요(모르면 검수 뒤 내용이 바뀌었는지 볼 수 없어요)")
+            if t.checks is None and t.reviews is None:
+                warnings.append(f"{where}: ```check·```review 블록이 없어요(관문이 확인할 수 없어요)")
             for c in t.checks or []:
                 reason = danger_reason(c.command)
                 if reason:
@@ -338,7 +374,8 @@ def main() -> None:
 
     if a.command == "list":
         rows = [f"{t.id} [{t.status}] {t.title} | 막힘: {', '.join(t.blocked_by or []) or '-'}"
-                f" | 파일: {', '.join(t.files) if t.files else '모름'} | 확인 {len(t.checks or [])}개" for t in tickets]
+                f" | 파일: {', '.join(t.files) if t.files else '모름'} | 확인 {len(t.checks or [])}개"
+                + (f" | 검수 {len(t.reviews)}개" if t.reviews else "") for t in tickets]
         show({"tickets": [asdict(t) for t in tickets]}, a.json, "\n".join(rows) or "티켓 없음")
     elif a.command == "frontier":
         s = frontier(tickets)

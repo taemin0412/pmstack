@@ -9,6 +9,10 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "next.py"
+sys.path.insert(0, str(TOOL.parent))
+import os as _os, tempfile as _tempfile  # noqa: E402
+_os.environ["PMSTACK_VERDICT_KEY"] = str(Path(_tempfile.gettempdir()) / "pmstack-test-verdict.key")  # 실제 열쇠를 건드리지 않음
+from gate import seal_digest  # noqa: E402
 
 
 def ticket(num: str, status: str, blocked: str = "None", extra: str = "") -> str:
@@ -525,6 +529,221 @@ class Next(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("지금 할 일", run.stdout)
         self.assertIn("set-status 01 claimed", run.stdout)
+
+
+    # 검수 항목(```review): 합치기 전에 검수자
+    REVIEW = "\n```review\n출처가 있다 => 줄 인용\n```"
+
+    def review_claimed(self) -> None:
+        self.write("01", ticket("01", "claimed", extra=self.REVIEW))
+        self.base = self.commit("01 검수 항목, claimed")
+
+    def verdict(self, mark: str, commit: str | None = None, name: str = "feat-01.verdict.tsv", item: str = "출처가 있다",
+                seal: bool = True) -> Path:
+        self.wt.mkdir(exist_ok=True)
+        tip = commit or self.git("rev-parse", "--short", "ticket/feat-01")
+        p = self.wt / name
+        p.write_text(f"commit\t{tip}\nseal\tn1\n1\t{item}\t{mark}\t증거\n", encoding="utf-8")
+        if seal:
+            p.with_name(p.name + ".seal").write_text(seal_digest("n1", self.git("rev-parse", tip)), encoding="utf-8")
+        return p
+
+    def merged_review_then_02(self) -> None:
+        """01(검수 티켓)을 검수·합친 뒤, 01과 같은 파일(pnl.py)을 고친 02가 끝난 상태."""
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과")
+        self.merge("ticket/feat-01")
+        self.write("01", ticket("01", "merged", extra=self.REVIEW))
+        self.commit("01 merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.status("02", "claimed", blocked="01")
+        self.implement("02")
+
+    def test_ticket_touching_merged_reviewed_file_reverifies(self):
+        self.merged_review_then_02()
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])  # 02가 01의 pnl.py를 고침: 합치기 전에 01을 다시 검수
+        cmd = data["actions"][0]["commands"][-1]
+        self.assertIn("verifier", cmd)
+        self.assertIn("--source ticket/feat-02", cmd)
+        self.assertIn("feat-01.verdict.next.tsv", cmd)
+        self.assertIn("feat-01.verifier.next.md", cmd)  # 처음 검수 지시문과 따로(시각이 섞이면 띄운 적 없는데 기다림)
+        (self.wt / "feat-01.verifier.md").write_text("옛 지시문", encoding="utf-8")  # 02 끝보다 새것이어도
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])
+        tip = self.git("rev-parse", "--short", "ticket/feat-02")
+        self.verdict("실패", commit=tip, name="feat-01.verdict.next.tsv")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["block"])  # 02가 01의 검수 항목을 깸: 02를 합치지 않음
+        self.assertEqual(data["actions"][0]["tickets"], ["02"])
+        self.verdict("통과", commit=tip, name="feat-01.verdict.next.tsv")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["merge"])
+        self.assertTrue(data["actions"][0]["commands"][1].startswith("mv "))  # 새 판정을 원래 자리로 옮긴 뒤 merger
+        self.assertIn("feat-01.verdict.tsv", data["actions"][0]["commands"][1])
+
+    def test_restart_retires_old_verdicts(self):
+        self.review_claimed()
+        wt = self.implement("01", finish=False)
+        self.verdict("실패", name="feat-01.verdict-1.tsv")
+        self.git("worktree", "remove", "--force", str(wt))
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restart"])
+        moves = [c for c in data["actions"][0]["commands"] if c.startswith("mv ")]
+        self.assertEqual(len(moves), 2)  # 판정과 봉인
+        self.assertIn("feat-01-old-", moves[0])
+        self.assertIn(".seal", moves[1])  # 새 브랜치의 시도 횟수와 섞이지 않게
+
+    def test_verdict_without_seal_is_verified_again(self):
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과", seal=False)  # implementer가 스스로 쓴 것 같은 판정: 봉인 없음
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])
+        self.assertTrue(any(".bad.tsv" in c for c in data["actions"][0]["commands"]))
+
+    def test_rework_moves_seal_with_verdict(self):
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("실패")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["rework"])
+        moves = [c for c in data["actions"][0]["commands"] if c.startswith("mv ")]
+        self.assertEqual(len(moves), 2)  # 봉인을 남기면 다시 하는 implementer가 옛 비밀값으로 판정을 쓸 틈이 생긴다
+        self.assertIn(".seal", moves[1])
+
+    def test_malformed_verdict_is_verified_again_not_rework(self):
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과", item="출처가 있음(바꿔 씀)")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])
+        self.assertTrue(any(".bad.tsv" in c for c in data["actions"][0]["commands"]))
+        self.assertEqual(list(self.wt.glob("feat-01.verdict-*.tsv")), [])
+
+    def test_verify_before_merge_then_merge_after_pass(self):
+        self.review_claimed()
+        self.implement("01")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])
+        cmds = "\n".join(data["actions"][0]["commands"])
+        self.assertIn("verifier", cmds)
+        self.assertIn("--source ticket/feat-01", cmds)
+        self.assertIn("feat-01.verdict.tsv", cmds)
+        self.assertIn("--wt-root", cmds)
+        self.verdict("통과")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["merge"])
+        self.assertIn("--wt-root", "\n".join(data["actions"][0]["commands"]))
+
+    def test_launched_verifier_is_waited_for(self):
+        self.review_claimed()
+        self.implement("01")
+        (self.wt / "feat-01.verifier.md").write_text("지시문", encoding="utf-8")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("검수자를 띄웠어요" in w for w in data["waiting"]))
+
+    def test_stale_verdict_for_old_tip_means_verify_again(self):
+        self.review_claimed()
+        wt = self.implement("01")
+        old = self.git("rev-parse", "--short", "ticket/feat-01")
+        (wt / "pnl.py").write_text("y\n", encoding="utf-8")
+        self.commit("더 고침", cwd=wt)
+        self.verdict("통과", commit=old)
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])
+
+    def test_failed_verdict_means_rework_then_block(self):
+        self.review_claimed()
+        wt = self.implement("01")
+        self.verdict("실패")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["rework"])
+        cmds = data["actions"][0]["commands"]
+        self.assertIn("feat-01.verdict-1.tsv", cmds[0])
+        self.assertIn(".seal", cmds[1])  # 봉인도 함께 옮김
+        self.assertIn("--rework", cmds[2])
+        (self.wt / "feat-01.verdict.tsv").rename(self.wt / "feat-01.verdict-1.tsv")
+        _, data = self.next()  # 옮긴 뒤 새 커밋 전: implementer가 고치는 중
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("고치는 중" in w for w in data["waiting"]))
+        os.utime(self.wt / "feat-01.verdict-1.tsv", (1, 1))  # 고친 커밋이 판정보다 나중
+        (wt / "pnl.py").write_text("y\n", encoding="utf-8")
+        self.commit("다시 고침", cwd=wt)
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])
+        (self.wt / "feat-01.verdict-2.tsv").write_text("x", encoding="utf-8")
+        self.verdict("실패")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["block"])
+        self.assertIn("set-status 01 blocked", data["actions"][0]["commands"][0])
+
+    def reviewed_and_fixed(self, fixed_file: str) -> None:
+        """01(검수 티켓)·02를 합치고 리뷰 보고를 쓴 뒤, fixer가 fixed_file을 고쳐 커밋한 상태."""
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과")
+        self.merge("ticket/feat-01")
+        self.write("01", ticket("01", "merged", extra=self.REVIEW))
+        self.commit("01 merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.status("02", "claimed", blocked="01")
+        wt2 = self.implement("02")
+        self.merge("ticket/feat-02")
+        self.status("02", "merged", blocked="01")
+        self.git("worktree", "remove", "--force", str(wt2))
+        (self.wt / "feat-review-01-02.md").write_text("지적", encoding="utf-8")
+        rwt = self.wt / "feat-fix-01-02"
+        self.git("worktree", "add", "-q", "-b", "review/feat-fix-01-02", str(rwt), "HEAD")
+        (rwt / fixed_file).write_text("고침\n", encoding="utf-8")
+        self.commit("리뷰 수정", cwd=rwt)
+
+    def test_fix_phase_not_stopped_by_blocked_ticket(self):
+        self.write("03", ticket("03", "blocked", extra="\n## BLOCKED\n\n- 이유: 요구 충돌\n"))
+        self.reviewed_and_fixed("notes.md")  # 검수 티켓 파일이 아님
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["merge-review"])  # BLOCKED 티켓(사람이 볼 일)만으로 멈추지 않음
+        self.assertTrue(any("03" in h for h in data["human"]))
+
+    def test_fix_touching_reviewed_file_is_verified_again(self):
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과")
+        self.merge("ticket/feat-01")
+        self.status("01", "merged")
+        self.write("01", ticket("01", "merged", extra=self.REVIEW))
+        self.commit("01 merged(검수 항목 유지)")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.status("02", "claimed", blocked="01")
+        wt2 = self.implement("02")
+        self.merge("ticket/feat-02")
+        self.status("02", "merged", blocked="01")
+        self.git("worktree", "remove", "--force", str(wt2))
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["review"])
+        (self.wt / "feat-review-01-02.md").write_text("지적: pnl.py 고치기", encoding="utf-8")
+        rwt = self.wt / "feat-fix-01-02"
+        self.git("worktree", "add", "-q", "-b", "review/feat-fix-01-02", str(rwt), "HEAD")
+        (rwt / "pnl.py").write_text("고침\n", encoding="utf-8")
+        self.commit("리뷰 수정", cwd=rwt)
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])  # 01(검수 티켓)의 pnl.py를 고침
+        self.assertIn("--source review/feat-fix-01-02", data["actions"][0]["commands"][-1])
+        tip = self.git("rev-parse", "--short", "review/feat-fix-01-02")
+        self.verdict("통과", commit=tip, name="feat-01.verdict.next.tsv")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["merge-review"])
+        self.assertTrue(data["actions"][0]["commands"][1].startswith("mv "))
+
+    def test_hold_defers_rework(self):
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("실패")
+        _, data = self.next("--hold")
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("[rework]" in w for w in data["waiting"]))
 
 
 if __name__ == "__main__":

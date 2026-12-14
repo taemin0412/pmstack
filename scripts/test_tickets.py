@@ -246,5 +246,31 @@ class Tickets(unittest.TestCase):
         self.assertIn("없", run.stderr)
 
 
+    # 검수 항목(```review)
+    def test_review_block_is_read_and_counts_as_a_check(self):
+        self.write("01-a.md", ticket("01", "문서", extra="\n```review\n모든 숫자 옆에  출처가 있다 => 줄 인용\n# 주석\n```\n"))
+        t = self.json_of("list")["tickets"][0]
+        self.assertEqual(t["reviews"], [{"item": "모든 숫자 옆에 출처가 있다", "evidence": "줄 인용"}])
+        self.assertIsNone(t["checks"])
+        self.assertNotIn("블록이 없어요", self.run_tool("check").stdout)
+        self.assertIn("검수 1개", self.run_tool("list").stdout)
+
+    def test_review_ticket_needs_files(self):
+        self.write("01-a.md", ticket("01", "문서", files="모름", extra="\n```review\n출처가 있다 => 줄 인용\n```\n"))
+        run = self.run_tool("check")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("고칠 파일을 적어야", run.stdout)
+
+    def test_bad_review_line_is_an_error(self):
+        self.write("01-a.md", ticket("01", "문서", extra="\n```review\n증거 모양이 없는 항목\n```\n"))
+        run = self.run_tool("check")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("review 줄 모양", run.stdout)
+
+    def test_no_check_and_no_review_warns(self):
+        self.write("01-a.md", ticket("01", "x"))
+        self.assertIn("```check·```review 블록이 없어요", self.run_tool("check").stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,10 @@ import unittest
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent / "prompt.py"
+sys.path.insert(0, str(TOOL.parent))
+import os as _os, tempfile as _tempfile  # noqa: E402
+_os.environ["PMSTACK_VERDICT_KEY"] = str(Path(_tempfile.gettempdir()) / "pmstack-test-verdict.key")  # 실제 열쇠를 건드리지 않음
+from gate import seal_digest  # noqa: E402
 
 
 def ticket(num: str, status: str, checks: list[str], files: str | None = "pnl.py", extra: str = "") -> str:
@@ -278,6 +282,94 @@ class Prompt(unittest.TestCase):
     def test_bad_base(self):
         run = self.prompt("implementer", str(self.feature), "01", "--base", "없는커밋", "--branch", "spec/feat")
         self.assertEqual(run.returncode, 2)
+
+
+    # 검수 항목(```review)
+    REVIEW = "\n```review\n출처가 있다 => 줄 인용\n```\n"
+
+    def review_ticket(self, status: str = "claimed") -> None:
+        text = "\n".join(["# 03: 문서", "", "**Blocked by:** None", "", f"**Status:** {status}", "", "**고칠 파일:** README.md",
+                          "", "- [ ] 기준"]) + self.REVIEW
+        self.write("03-c.md", text)
+        self.base = self.commit("03")
+
+    def test_implementer_of_review_only_ticket(self):
+        self.review_ticket()
+        run = self.implementer("03")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--no-review", run.stdout)
+        self.assertIn("검수 항목만", run.stdout)
+        self.assertIn("수용 기준도 `- [x]`로", run.stdout)  # 체크가 없으면 next.py가 끝난 줄 모른다
+        self.assertIn("출처가 있다 => 줄 인용", run.stdout)
+        self.assertNotIn("{{", run.stdout)
+
+    def test_verifier(self):
+        self.review_ticket()
+        wt = Path(self.tmp.name) / "wt03"
+        self.git("worktree", "add", "-q", "-b", "ticket/feat-03", str(wt), "HEAD")
+        out = Path(self.tmp.name) / "v.tsv"
+        run = self.prompt("verifier", str(self.feature), "03", "--base", self.base, "--branch", "spec/feat",
+                          "--source", "ticket/feat-03", "--worktree", str(wt), "--out", str(out))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("1. 출처가 있다 => 줄 인용", run.stdout)
+        self.assertIn(f"commit\\t{self.base}", run.stdout)
+        self.assertIn(str(out.resolve()), run.stdout)
+        seal = out.with_name(out.name + ".seal").read_text(encoding="utf-8").strip()  # 비밀값의 해시만 파일에
+        nonce = run.stdout.split("seal\\t", 1)[1].split()[0]
+        full = self.git("rev-parse", "ticket/feat-03")
+        self.assertEqual(seal, seal_digest(nonce, full))
+        self.assertNotIn(nonce, seal)
+        self.assertNotIn("{{", run.stdout)
+        no_review = self.prompt("verifier", str(self.feature), "01", "--base", self.base, "--branch", "spec/feat",
+                                "--source", "ticket/feat-03", "--worktree", str(wt))
+        self.assertEqual(no_review.returncode, 2)
+        self.assertIn("review 항목이 없어요", no_review.stderr)
+        self.git("worktree", "remove", str(wt))
+
+    def test_verifier_refuses_worktree_not_at_source(self):
+        self.review_ticket()
+        self.git("branch", "ticket/feat-03", "HEAD~1")
+        run = self.prompt("verifier", str(self.feature), "03", "--base", self.base, "--branch", "spec/feat",
+                          "--source", "ticket/feat-03", "--worktree", str(self.repo))
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("HEAD가", run.stderr)
+
+    def test_rework_lists_failed_items(self):
+        self.review_ticket()
+        verdict = Path(self.tmp.name) / "v.tsv"
+        verdict.write_text(f"commit\t{self.base}\n1\t출처가 있다\t실패\t3번째 줄에 출처 없음\n", encoding="utf-8")
+        run = self.implementer("03", "--rework", str(verdict))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("다시 하기", run.stdout)
+        self.assertIn("출처가 있다 — 검수자 증거: 3번째 줄에 출처 없음", run.stdout)
+        verdict.write_text(f"commit\t{self.base}\n1\t출처가 있다\t통과\t있음\n", encoding="utf-8")
+        self.assertEqual(self.implementer("03", "--rework", str(verdict)).returncode, 2)
+
+    def test_merger_gate_reads_verdicts(self):
+        self.review_ticket()
+        root = Path(self.tmp.name) / "wtroot"
+        run = self.prompt("merger", str(self.feature), "03", "--base", self.base, "--branch", "spec/feat",
+                          "--source", "spec/feat", "--wt-root", str(root))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(f'--verdicts "{root.resolve()}"', run.stdout)
+        plain = self.prompt("merger", str(self.feature), "01", "--base", self.base, "--branch", "spec/feat", "--source", "spec/feat")
+        self.assertNotIn("--verdicts", plain.stdout)  # 검수 항목 없는 티켓만이면 그대로
+
+    def test_fixer_gate_leaves_reviews_pending(self):
+        self.review_ticket("merged")
+        run = self.prompt("fixer", str(self.feature), "--tickets", "03", "--base", self.base, "--branch", "spec/feat",
+                          "--review", str(Path(self.tmp.name) / "r.md"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("--no-review", run.stdout)
+        self.assertNotIn("--verdicts", run.stdout)
+
+    def test_refuses_ticket_without_check_and_review(self):
+        self.write("03-c.md", "\n".join(["# 03: x", "", "**Blocked by:** None", "", "**Status:** claimed", "",
+                                          "**고칠 파일:** a.md", ""]))
+        self.base = self.commit("03")
+        run = self.implementer("03")
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("check·```review 블록이 없어요", run.stderr)
 
 
 if __name__ == "__main__":
