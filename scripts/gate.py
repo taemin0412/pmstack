@@ -1,6 +1,6 @@
 """관문: 티켓의 ```check 명령과 명세의 ```smoke 조합을 실제로 돌려 판정한다.
 
-사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke | --tagged-smoke | --red | --witness <폴더> [--preview <명령>]...] [--cwd <저장소>] [--timeout 초] [--json]
+사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke | --tagged-smoke | --red | --witness <폴더> [--preview <명령>]...] [--reapprove 02] [--cwd <저장소>] [--timeout 초] [--json]
 - 고르는 티켓: --tickets를 주면 그 티켓들, 안 주면 합쳐진 티켓(merged, done) 전부.
 - 명세(<기능 폴더>/spec.md)의 ```smoke 블록: `python pnl.py a.csv {--detail} {--sort pnl} => 0`처럼
   {…}로 묶은 부분을 넣고 빼는 모든 조합(최대 64개)을 돌린다.
@@ -14,6 +14,8 @@
   티켓·명세와 (git이면) 커밋 안 된 파일은 덮어쓰지 않는다. --preview "<명령>"(여러 번)은 그 복사본에서 돌린 출력을
   판정과 무관하게 보여 준다(티켓 승인 때 "이렇게 나올 거예요" 미리보기).
 --red의 종료 코드: 모든 티켓이 빨강·면제면 0, 아니면 1, 입력 오류 2.
+--reapprove <번호>(--red·--witness와 함께): 사람이 다시 승인하려고 고치는 BLOCKED 티켓을 BLOCKED가 아닌 것처럼 본다
+  (그 티켓의 BLOCKED 절은 사람이 승인한 뒤 지운다). 이름을 준 티켓만이고, BLOCKED가 아닌 티켓을 주면 입력 오류다.
 판정과 종료 코드: 통과 0 / 실패 1 / BLOCKED 2 (위험 명령, BLOCKED 티켓, 확인 없음, 입력 오류 → 사람이 볼 일).
 """
 
@@ -170,8 +172,18 @@ def verify_base(base: str, folder: Path) -> None:
         raise GateError(f"기준 커밋 '{base}'을 찾을 수 없어요")
 
 
+def reapproved(tickets: list[T.Ticket], ids: set[str], picked: list[str] | None = None) -> set[str]:
+    by_id = {t.id: t for t in tickets}
+    if picked is not None and ids - set(picked):
+        raise GateError(f"--reapprove 티켓이 --tickets에 없어요: {', '.join(sorted(ids - set(picked)))}")
+    wrong = sorted(i for i in ids if i not in by_id or by_id[i].status != "blocked")
+    if wrong:
+        raise GateError(f"--reapprove는 BLOCKED 티켓만 받아요: {', '.join(wrong)}")
+    return ids
+
+
 def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float,
-         base: str | None = None, tagged_only: bool = False) -> dict:
+         base: str | None = None, tagged_only: bool = False, reapprove: set[str] = frozenset()) -> dict:
     """base가 있으면, 확인 방법(```check, 명세의 ```smoke)이 그 커밋 때와 다를 때 돌리지 않고 BLOCKED."""
     if base:
         verify_base(base, folder)
@@ -194,7 +206,7 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
             if m and T.norm_id(m.group("id")) not in by_id:
                 skipped[T.norm_id(m.group("id"))] = f"기준 커밋 {base}에 있던 티켓 파일이 없어졌어요"
     for t in chosen:
-        if t.status == "blocked":
+        if t.status == "blocked" and t.id not in reapprove:
             skipped[t.id] = "BLOCKED 티켓이라 돌리지 않음"
             continue
         if t.problems:
@@ -241,24 +253,25 @@ def gate(folder: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, 
 RED_WAIVER = re.compile(r"^(?:\*\*)?빨간 확인:(?:\*\*)?[ \t]*필요 없음[^\r\n]*\r?$", re.M)
 
 
-def red(folder: Path, picked: list[str] | None, cwd: Path | None, timeout: float) -> dict:
+def red(folder: Path, picked: list[str] | None, cwd: Path | None, timeout: float, reapprove: set[str] = frozenset()) -> dict:
     """구현 전 빨간 확인: 아직 안 끝난 티켓의 check가 이미 모두 통과(초록)하면 그 티켓은 바뀔 동작을 못 잡거나,
     옛 동작을 고정해 요구와 부딪히거나, 다른 티켓이 이미 그 일을 했다. `**빨간 확인:** 필요 없음 — 이유` 줄로 면제한다."""
     tickets = T.load(folder)
     by_id = {t.id: t for t in tickets}
+    reapprove = reapproved(tickets, set(reapprove), picked)
     if picked is not None:
         unknown = [i for i in picked if i not in by_id]
         if unknown:
             raise GateError(f"없는 티켓: {', '.join(unknown)}")
         chosen = [by_id[i] for i in picked]
     else:
-        chosen = [t for t in tickets if t.status not in T.SATISFIED and t.status != "blocked"]
+        chosen = [t for t in tickets if t.status not in T.SATISFIED and (t.status != "blocked" or t.id in reapprove)]
     where = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
     states: dict[str, str] = {}
     hint: list[str] = []  # 지금도 통과하는 확인(옛 동작 지킴)과 실패하는 확인이 섞인 티켓: 함께 될 수 있는지 증인 검사로 본다
     ordered: list[Result] = []
     for t in chosen:
-        if t.status == "blocked":
+        if t.status == "blocked" and t.id not in reapprove:
             states[t.id] = "BLOCKED"
             continue
         if t.problems:
@@ -299,7 +312,7 @@ def uncommitted(src: Path) -> set[str]:
 
 
 def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float,
-            previews: list[str] | None = None) -> dict:
+            previews: list[str] | None = None, reapprove: set[str] = frozenset()) -> dict:
     """증인 검사: 시험 구현으로 모든 확인을 함께 통과시킬 수 있는지 작업 트리 복사본에서 본다."""
     src = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
     try:
@@ -322,8 +335,9 @@ def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cw
     if bad:
         raise GateError("시험 구현이 커밋 안 된 파일을 덮어써요(새 기대 파일·확인 도구일 수 있어요. 구현 파일만 넣거나, "
                         "구현 파일이면 먼저 커밋해요): " + ", ".join(r.as_posix() for r in bad))
+    reapprove = reapproved(T.load(folder), set(reapprove), picked)
     if picked is None:
-        picked = [t.id for t in T.load(folder) if t.status != "blocked"]
+        picked = [t.id for t in T.load(folder) if t.status != "blocked" or t.id in reapprove]
     tmp = Path(tempfile.mkdtemp(prefix="witness-"))
     try:
         copy = tmp / src.name
@@ -345,7 +359,7 @@ def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cw
                 raise GateError(f"미리보기용 복사본을 만들지 못했어요: {e}")
             for r in shows:
                 run(r, look, timeout, head=6000)
-        data = gate(copy / folder_rel, picked, smoke, copy, timeout)
+        data = gate(copy / folder_rel, picked, smoke, copy, timeout, reapprove=reapprove)
         data["previews"] = [{"command": r.command, "exit": r.exit, "refused": r.refused, "output": r.output} for r in shows]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -439,9 +453,15 @@ def main() -> None:
                    help="증인 검사: 시험 구현 파일을 같은 경로로 덮어쓴 복사본에서 확인을 함께 돌림(기본: BLOCKED 아닌 티켓 전부)")
     p.add_argument("--preview", action="append", metavar="명령",
                    help="--witness와 함께: 시험 구현 복사본에서 이 명령을 돌려 출력을 보여 줌(판정과 무관, 여러 번 가능)")
+    p.add_argument("--reapprove", metavar="번호",
+                   help="--red·--witness와 함께: 다시 승인하려고 고친 BLOCKED 티켓(쉼표)을 BLOCKED가 아닌 것처럼 봄")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
     picked = [T.norm_id(x) for x in a.tickets.split(",") if x.strip()] if a.tickets else None
+    again = {T.norm_id(x) for x in a.reapprove.split(",") if x.strip()} if a.reapprove else set()
+    if again and not (a.red or a.witness):
+        print("판정: BLOCKED — --reapprove는 --red나 --witness와 함께만 써요", file=sys.stderr)
+        sys.exit(2)
     if a.preview and not a.witness:
         print("판정: BLOCKED — --preview는 --witness와 함께만 써요", file=sys.stderr)
         sys.exit(2)
@@ -450,7 +470,7 @@ def main() -> None:
         sys.exit(2)
     if a.red:
         try:
-            data = red(a.folder, picked, a.cwd, a.timeout)
+            data = red(a.folder, picked, a.cwd, a.timeout, again)
         except (GateError, SystemExit) as e:
             if isinstance(e, SystemExit) and not isinstance(e.code, str):
                 raise
@@ -460,7 +480,7 @@ def main() -> None:
         sys.exit(0 if data["verdict"] == "빨강" else 1)
     try:
         if a.witness:
-            data = witness(a.folder, a.witness, picked, not a.no_smoke, a.cwd, a.timeout, a.preview)
+            data = witness(a.folder, a.witness, picked, not a.no_smoke, a.cwd, a.timeout, a.preview, again)
         else:
             data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke)
     except (GateError, SystemExit) as e:  # 입력·확인 방법 고장은 사람이 볼 일(BLOCKED)

@@ -1,6 +1,6 @@
 """implement-spec의 다음 할 일 계산기.
 
-사용: python -I -X utf8 next.py <기능 폴더> --base <승인 커밋> --branch <통합 브랜치> [--wt-root <폴더>] [--done 01,02] [--json]
+사용: python -I -X utf8 next.py <기능 폴더> --base <승인 커밋> --branch <통합 브랜치> [--origin <처음 승인 커밋>] [--wt-root <폴더>] [--done 01,02] [--hold] [--json]
 
 통합 브랜치 폴더에서 돌린다. 티켓 상태 줄, 브랜치, worktree, 합친 커밋을 읽어 지금 할 일과 그 명령을 순서대로 낸다.
 아무것도 바꾸지 않는다. 명령은 부모가 돌리고, 서브에이전트도 부모가 띄운다. 할 일을 하고 나면 다시 돌린다.
@@ -10,6 +10,12 @@
 worktree와 지시문 파일은 --wt-root(기본: 저장소 옆 <저장소 이름>.wt) 아래 <기능>-<NN>에 둔다.
 상태 읽는 법: implementer 브랜치에 체크 표시(`- [x]`) 커밋이 있으면 끝남, 합친 커밋의 두 번째 부모가 그 브랜치 끝이면
 합쳐짐, 통합 브랜치 폴더에 MERGE_HEAD가 있으면 merger가 합치는 중.
+낡은 브랜치: 승인 커밋이 중간에 바뀌어(사람이 티켓을 고쳐 다시 승인) 브랜치가 지금 승인 커밋보다 먼저 갈라졌고, 그 사이에
+그 티켓의 내용(Status 줄 빼고)이나 그 티켓 check가 쓰는 확인 파일이 바뀌었으면, 합치지 않고 restart를 낸다.
+시작점(origin): 승인 커밋과 티켓 브랜치들이 갈라진 곳 중 가장 이른 곳. 승인이 바뀌어도 먼저 합친 티켓이 리뷰·요약에서 빠지지 않게
+리뷰 기준점과 끝 요약의 log·diff는 여기서부터다. 지난 실행이 done으로 닫은 커밋보다 앞은 세지 않는다. 지난 실행을 done 없이
+버려 남은 브랜치는 이번 것과 구별할 수 없으니, 승인 커밋을 바꿨으면 --origin <이번 실행의 처음 승인 커밋>으로 정해 준다.
+--hold: 사람의 답을 기다리는 동안(중간 멈춤, 방향 반대) 새 claim·start·restart·merge·리뷰·닫기·끝 보고를 할 일에서 빼고 "미룸"으로만 보인다.
 단계(phase): tickets, busy(합치는 중), review, close, done(끝), human(BLOCKED 때문에 멈춤).
 종료 코드: 0 계산함(할 일이 없어도), 2 입력·상태 오류.
 """
@@ -17,6 +23,7 @@ worktree와 지시문 파일은 --wt-root(기본: 저장소 옆 <저장소 이�
 from __future__ import annotations
 
 import argparse
+import re
 import json
 import subprocess
 import sys
@@ -27,8 +34,13 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import tickets as T  # noqa: E402
 from gate import decode, feature_dir, repo_root  # noqa: E402
+from prompt import guard_files  # noqa: E402
 
 PY = "python -I -X utf8"
+HELD = ("claim", "start", "restart", "merge", "review", "fix", "merge-review", "close", "report")  # --hold 때 미루는 할 일
+ARTIFACTS = "__pycache__·*.pyc·빌드 결과 같은 산출물"
+STATUS_LINE = re.compile(r"^[\s*_-]*Status:")  # 낡음 판정에서 상태 줄은 빼고 비교
+ADDED_DONE = re.compile(r"^\+[\s*_-]*Status:[\s*]*done[\s*]*$")  # 티켓을 done으로 닫은 diff 줄
 
 
 class NextError(Exception):
@@ -78,12 +90,71 @@ class State:
         if errors:
             raise NextError("tickets check 오류: " + "; ".join(errors))
         self.by_id = {t.id: t for t in self.tickets}
-        merges = out(self.repo, "log", "--merges", "--format=%P", f"{self.base}..HEAD").splitlines()
+        self.hold = a.hold
+        self.given_origin = a.origin
+        self.origin = self.find_origin()
+        merges = out(self.repo, "log", "--merges", "--format=%P", f"{self.origin}..HEAD").splitlines()
         self.merged_tips = {sha for line in merges for sha in line.split()[1:]}  # 합친 커밋의 두 번째 부모부터
         self.worktrees = {Path(line[9:]).resolve() for line in out(self.repo, "worktree", "list", "--porcelain").splitlines()
                           if line.startswith("worktree ")}
         self.done_ids = {T.norm_id(x) for x in (a.done or "").split(",") if x.strip()}
         self.merging = git(self.repo, "rev-parse", "-q", "--verify", "MERGE_HEAD").returncode == 0
+
+    def fork_at(self, ref: str) -> int | None:
+        """브랜치가 통합 브랜치 줄기(첫 부모)에서 갈라진 곳의 줄기 위치(0 = HEAD, 클수록 오래됨).
+        브랜치의 첫 부모를 따라가므로, implementer가 나중에 통합 브랜치를 합쳐도 처음 갈라진 곳이 나온다."""
+        if ref not in self.forks:
+            self.forks[ref] = None
+            with subprocess.Popen(["git", "-C", str(self.repo), "rev-list", "--first-parent", f"refs/heads/{ref}"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as p:
+                for c in p.stdout:  # 줄기에 닿으면 바로 멈춘다(긴 히스토리를 끝까지 읽지 않게)
+                    if c.strip() in self.where:
+                        self.forks[ref] = self.where[c.strip()]
+                        break
+                p.kill()
+        return self.forks[ref]
+
+    def closed_at(self, oldest: int) -> int | None:
+        """줄기에서 line[oldest] 뒤부터 승인 커밋까지, 티켓을 done으로 닫은 가장 최근 커밋의 위치."""
+        log = out(self.repo, "log", "--first-parent", "-p", "-U0", "--format=%x01%H", "-G", r"Status:[[:space:]*]*done",
+                  f"{self.line[oldest]}..{self.line[self.base_at]}", "--", f"{self.rel}/issues")
+        for chunk in log.split("\x01")[1:]:
+            sha, _, diff = chunk.partition("\n")
+            if any(ADDED_DONE.match(l) for l in diff.splitlines()):
+                return self.where.get(sha.strip())
+        return None
+
+    def find_origin(self) -> str:
+        """승인 커밋과, 이번 실행의 티켓 브랜치들이 줄기에서 갈라진 곳 중 가장 이른 곳. 지난 실행이 티켓을 done으로
+        닫은 커밋보다 앞으로는 가지 않는다(남겨 둔 지난 브랜치가 리뷰·요약에 다시 들어오지 않게)."""
+        self.line = out(self.repo, "rev-list", "--first-parent", "HEAD").splitlines()
+        self.where = {sha: n for n, sha in enumerate(self.line)}
+        self.forks: dict[str, int | None] = {}
+        self.base_at = self.where.get(out(self.repo, "rev-parse", f"{self.base}^{{commit}}"))
+        if self.base_at is None:
+            raise NextError(f"승인 커밋 {self.base}가 통합 브랜치 {self.branch}의 줄기(첫 부모)에 없어요. --base를 확인해요")
+        self.origin_from: list[str] = []
+        if self.given_origin:
+            at = self.where.get(out(self.repo, "rev-parse", f"{self.given_origin}^{{commit}}"))
+            if at is None or at < self.base_at:
+                raise NextError(f"--origin {self.given_origin}는 승인 커밋 {self.base}이거나 그보다 앞의 줄기 커밋이어야 해요")
+            self.origin_from = ["--origin"]
+            return out(self.repo, "rev-parse", "--short", self.line[at])
+        forks = {t.id: f for t in self.tickets if t.status != "done" and self.sha(f"ticket/{self.name}-{t.id}")
+                 for f in [self.fork_at(f"ticket/{self.name}-{t.id}")] if f is not None and f > self.base_at}
+        if forks:
+            floor = self.closed_at(max(forks.values()))
+            forks = {i: f for i, f in forks.items() if floor is None or f <= floor}
+        if not forks:
+            return self.base
+        oldest = max(forks.values())
+        self.origin_from = sorted(i for i, f in forks.items() if f == oldest)
+        return out(self.repo, "rev-parse", "--short", self.line[oldest])
+
+    def origin_note(self) -> str:
+        if self.origin_from == ["--origin"]:
+            return "--origin으로 정함"
+        return f"티켓 {', '.join(self.origin_from)} 브랜치가 갈라진 곳"
 
     # 경로와 명령
     def ticket_rel(self, t: T.Ticket) -> str:
@@ -113,6 +184,23 @@ class State:
         sha = self.sha(ref)
         return bool(sha) and sha in self.merged_tips
 
+    def stale(self, ref: str, t: T.Ticket) -> bool:
+        """승인 커밋보다 먼저 갈라졌고, 그 뒤 이 티켓의 내용이나 확인 파일이 바뀐 브랜치(옛 구현은 바뀐 요구를 모른다)."""
+        at = self.fork_at(ref)
+        if at is not None and at <= self.base_at:
+            return False
+        if at is None:
+            return True
+        fork = self.line[at]
+        rel = self.ticket_rel(t)
+
+        def body(rev: str) -> list[str]:
+            return [l for l in out(self.repo, "show", f"{rev}:{rel}").splitlines() if not STATUS_LINE.match(l)]
+        if body(fork) != body(self.base):
+            return True
+        files = guard_files(self.repo, [t], [], set(t.files or []))
+        return bool(files) and git(self.repo, "diff", "--quiet", fork, self.base, "--", *files).returncode != 0
+
     def ahead(self, ref: str) -> int:
         return int(out(self.repo, "rev-list", "--count", f"HEAD..refs/heads/{ref}") or 0)
 
@@ -141,9 +229,14 @@ def plan(s: State) -> dict:
     actions: list[Action] = []
     waiting: list[str] = []
     human: list[str] = []
-    result = {"feature": s.rel, "branch": s.branch, "tip": s.tip, "base": s.base, "wt_root": str(s.wt_root)}
+    result = {"feature": s.rel, "branch": s.branch, "tip": s.tip, "base": s.base, "origin": s.origin,
+              "origin_note": s.origin_note() if s.origin != s.base else "", "wt_root": str(s.wt_root)}
 
     def done(phase: str) -> dict:
+        if s.hold:
+            for a in [a for a in actions if a.kind in HELD]:
+                actions.remove(a)
+                waiting.append(f"멈춤(--hold) 중이라 미뤘어요: [{a.kind}] {', '.join(a.tickets)}. 사람이 답한 뒤 --hold 없이 다시 돌려요")
         return {**result, "phase": phase, "actions": [asdict(a) for a in actions], "waiting": waiting, "human": human}
 
     # 1. 바꾸고 커밋하지 않은 Status 줄
@@ -182,6 +275,15 @@ def plan(s: State) -> dict:
             to_start.append(t)
         elif s.is_merged(branch):
             set_merged.append(t.id)
+        elif s.stale(branch, t):
+            old = f"{branch}-old-{s.sha(branch)[:7]}"
+            actions.append(Action(
+                "restart",
+                f"{t.id}: 브랜치 {branch}는 지금 승인 커밋 {s.base}보다 먼저 갈라졌고, 그 뒤 이 티켓(또는 그 확인 파일)이 바뀌었어요"
+                f"(사람이 고쳐 다시 승인). 옛 구현은 바뀐 요구를 모르니 합치지 않아요. 그 worktree에서 implementer가 아직 돌고 있지 "
+                f"않은지 본 뒤 정리하고(거부되면 `git -C {q(wt)} status --short --untracked-files=all`로 보고, 다시 생기는 "
+                f"{ARTIFACTS}뿐일 때만 --force), 옛 브랜치는 이름을 바꿔 증거로 남겨요. next.py를 다시 돌리면 새로 시작(start)이 나와요",
+                ([f"git worktree remove {q(wt)}"] if has_wt else []) + [f"git branch -m {branch} {old}"], [t.id]))
         elif s.ahead(branch) and (s.ticked(branch, t) or t.id in s.done_ids):
             to_merge.append(t)
         elif not has_wt:
@@ -202,7 +304,9 @@ def plan(s: State) -> dict:
         waiting.append(f"{tid}: {', '.join(missing)}이 합쳐지기를 기다려요")
 
     if cleanup:
-        actions.append(Action("cleanup", "끝난(또는 BLOCKED) 티켓의 worktree를 정리해요(브랜치는 남겨요)", cleanup))
+        actions.append(Action("cleanup", "끝난(또는 BLOCKED) 티켓의 worktree를 정리해요(브랜치는 남겨요). 추적 안 되는 파일 때문에 "
+                              "거부되면 `git -C <worktree> status --short --untracked-files=all`로 보고, 다시 생기는 "
+                              f"{ARTIFACTS}뿐일 때만 `--force`를 붙여요", cleanup))
     # 2. 합쳐진 티켓의 상태부터(다음 merger 지시문이 그 상태를 읽음)
     if set_merged:
         actions.append(Action("set-merged", "merger가 합친 티켓을 merged로 바꿔 커밋해요",
@@ -243,7 +347,9 @@ def plan(s: State) -> dict:
         brief = s.wt_root / f"{s.name}-{t.id}.merger.md"
         actions.append(Action(
             "merge",
-            f"{t.id} implementer가 끝났어요. 보고와 브랜치를 대조한 뒤(바뀐 파일, `스킬:` 줄에 '안 부름'·'실패'가 없는지) "
+            f"{t.id} implementer가 끝났어요. 보고와 브랜치를 대조한 뒤(아래 diff의 바뀐 파일이 보고와 같은지, {ARTIFACTS}이 "
+            f"커밋되지 않았는지(있으면 implementer에게 `git rm --cached`로 추적만 빼게 하고 합치지 않음), `스킬:` 줄에 "
+            f"'안 부름'·'실패'가 없는지) "
             f"merger 지시문을 지금 만들고 바로 merger를 통합 브랜치 폴더에서 띄워요. BLOCKED 보고면 그 기록을 티켓 끝 "
             f"`## BLOCKED` 절로 붙이고(커밋하지 않음) merger는 띄우지 않아요",
             [f"git diff --stat {s.branch}...ticket/{s.name}-{t.id}",
@@ -269,7 +375,7 @@ def plan(s: State) -> dict:
                 "만든 것(티켓마다 한 줄), 실제 출력 핵심(아래 관문 결과와 프로그램을 돌린 결과 몇 줄), 리뷰에서 고친 것·남긴 것, "
                 f"사람이 볼 일(BLOCKED·결정할 것), 원본 위치(통합 브랜치 {s.branch}, {', '.join(where)}). "
                 "통합 브랜치를 main에 합치는 일은 사람이 해요",
-                [f"git log --oneline {s.base}..HEAD", f"git diff --stat {s.base}..HEAD", s.gate_cmd(finished)], finished))
+                [f"git log --oneline {s.origin}..HEAD", f"git diff --stat {s.origin}..HEAD", s.gate_cmd(finished)], finished))
         return done("human" if human else "done")
     rnd = "-".join(merged)  # 이번 차례에 합친 티켓. 옛 차례의 리뷰 기록과 섞이지 않게 이름에 붙인다
     review = f"review/{s.name}-fix-{rnd}"
@@ -281,8 +387,12 @@ def plan(s: State) -> dict:
         actions.append(Action(
             "review",
             f"모든 티켓이 합쳐졌어요. (1) 통합 관문을 돌려요. 통과가 아니면 멈추고 사람에게 보고해요. (2) Skill "
-            f"`pmstack:standards-review`로 기준점 {s.base}부터 리뷰하고 보고를 {q(report)}에 저장해요. 저장한 뒤 "
-            "next.py를 다시 돌리면 고칠 길(fix)과 닫는 길(close)이 나와요",
+            f"`pmstack:standards-review`로 기준점 {s.origin}부터 리뷰하고"
+            + (f"(승인 커밋 {s.base}가 중간에 바뀌어, 먼저 합친 티켓이 빠지지 않게 처음 갈라진 곳부터: {s.origin_note()}. "
+               "이번 실행의 처음 승인 커밋과 다르면 next.py에 --origin <처음 승인 커밋>을 붙여 다시 돌려요)" if s.origin != s.base else "")
+            + f" 보고를 {q(report)}에 저장해요. 리뷰 서브에이전트에게는 읽기만 시키고, 이 통합 브랜치 폴더에서 "
+            "`git stash`·`reset`·`checkout`·`clean`·`commit`을 하지 말라고(실험은 저장소 밖 복사본에서) 지시문에 적어요. "
+            "저장한 뒤 next.py를 다시 돌리면 고칠 길(fix)과 닫는 길(close)이 나와요",
             [s.gate_cmd(merged)], merged))
         return done("review")
     if not s.sha(review):
@@ -299,7 +409,8 @@ def plan(s: State) -> dict:
                               close, merged))
         return done("review")
     if s.is_merged(review):
-        actions.append(Action("close", "리뷰 수정이 합쳐졌어요. 통합 관문을 다시 돌려 통과하면 티켓을 done으로 닫고 정리해요",
+        actions.append(Action("close", "리뷰 수정이 합쳐졌어요. 통합 관문을 다시 돌려 통과하면 티켓을 done으로 닫고 정리해요"
+                              f"(worktree 정리가 거부되면 남은 것이 다시 생기는 {ARTIFACTS}뿐일 때만 --force)",
                               close + ([f"git worktree remove {q(rwt)}"] if rwt.resolve() in s.worktrees else []), merged))
         return done("close")
     if s.ahead(review) and s.launched(s.wt_root / f"{s.name}-fix-{rnd}.merger.md", review):
@@ -310,7 +421,8 @@ def plan(s: State) -> dict:
         brief = s.wt_root / f"{s.name}-fix-{rnd}.merger.md"
         actions.append(Action(
             "merge-review",
-            "fixer가 커밋했어요. 보고를 대조한 뒤(지적별 고침/BLOCKED, `스킬:` 줄) 리뷰 수정 merger를 지금 만들어 띄워요. "
+            f"fixer가 커밋했어요. 보고를 대조한 뒤(지적별 고침/BLOCKED, 아래 diff가 보고와 같은지, {ARTIFACTS}이 없는지, "
+            "`스킬:` 줄) 리뷰 수정 merger를 지금 만들어 띄워요. "
             "fixer가 BLOCKED로 남긴 지적은 사람이 볼 일로 보고해요",
             [f"git diff --stat {s.branch}...{review}",
              f"{s.tool('prompt.py')} merger {q(s.rel)} --review-branch {review} --tickets {','.join(merged)} "
@@ -326,7 +438,9 @@ TITLES = {"tickets": "티켓 진행", "busy": "합치는 중", "review": "리뷰
 
 
 def text(data: dict) -> str:
-    lines = [f"기능: {data['feature']}  (통합 브랜치 {data['branch']}, 끝 {data['tip']}, 승인 {data['base']})",
+    lines = [f"기능: {data['feature']}  (통합 브랜치 {data['branch']}, 끝 {data['tip']}, 승인 {data['base']}"
+             + (f", 시작점 {data['origin']}({data['origin_note']})" if data.get("origin", data["base"]) != data["base"] else "")
+             + ")",
              f"단계: {TITLES[data['phase']]}"]
     if data["actions"]:
         lines.append("지금 할 일:")
@@ -349,6 +463,10 @@ def main() -> None:
     p.add_argument("--branch", required=True, help="통합 브랜치(지금 폴더의 브랜치여야 함)")
     p.add_argument("--wt-root", help="worktree·지시문을 둘 폴더(기본: 저장소 옆 <이름>.wt)")
     p.add_argument("--done", help="체크 표시 없이도 끝난 implementer 티켓 번호(쉼표). 보고가 '통과'인데 증명한 기준이 0개일 때")
+    p.add_argument("--origin", metavar="커밋",
+                   help="리뷰·끝 요약의 시작점. 승인 커밋을 중간에 바꿨으면 이번 실행의 처음 승인 커밋을 준다(없으면 자동)")
+    p.add_argument("--hold", action="store_true",
+                   help="사람의 답을 기다리는 동안: 새 claim·start·restart·merge·리뷰·닫기·끝 보고를 미룸으로만 보임")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
     try:

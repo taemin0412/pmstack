@@ -341,6 +341,172 @@ class Next(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertIn("spec/feat", run.stderr)
 
+    # 사람이 티켓을 고쳐 다시 승인(새 승인 커밋)
+    def reapprove(self, num: str, message: str) -> str:
+        self.write(num, ticket(num, "claimed", extra="\n바뀐 요구"))
+        self.base = self.commit(message)
+        return self.base
+
+    def test_reapproved_ticket_with_ticked_branch_restarts(self):
+        self.status("01", "claimed")
+        self.implement("01")  # 체크 표시까지 끝난 옛 구현
+        self.reapprove("01", "01 다시 승인")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restart"])  # 옛 구현을 합치라고 하지 않는다
+        cmds = "\n".join(data["actions"][0]["commands"])
+        self.assertIn(f'git worktree remove "{self.wt / "feat-01"}"', cmds)
+        self.assertIn("git branch -m ticket/feat-01 ticket/feat-01-old-", cmds)
+
+    def test_unrelated_ticket_still_merges_after_reapproval(self):
+        self.write("02", ticket("02", "claimed"))
+        self.status("01", "claimed")
+        self.implement("01")
+        self.implement("02")
+        self.reapprove("02", "02 다시 승인")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restart", "merge"])
+        self.assertEqual(data["actions"][0]["tickets"], ["02"])
+        self.assertEqual(data["actions"][1]["tickets"], ["01"])  # 바뀌지 않은 티켓은 다시 시작하지 않는다
+
+    def test_changed_check_file_makes_branch_stale(self):
+        self.status("01", "claimed")
+        self.implement("01")
+        (self.repo / "check_sample.py").write_text("print('OK 2')\n", encoding="utf-8")
+        self.base = self.commit("확인 도구 다시 승인")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restart"])
+
+    def test_base_moved_without_ticket_change_still_merges(self):
+        self.status("01", "claimed")
+        self.implement("01")
+        (self.feature / "spec.md").write_text("# 명세\n덧붙임\n", encoding="utf-8")
+        self.base = self.commit("명세만 다시 승인")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["merge"])
+
+    def test_review_starts_where_first_ticket_branched(self):
+        self.write("02", ticket("02", "claimed"))
+        self.status("01", "claimed")
+        self.implement("01")
+        self.merge("ticket/feat-01")
+        self.status("01", "merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        new = self.reapprove("02", "02 다시 승인")
+        self.implement("02")
+        self.merge("ticket/feat-02")
+        self.status("02", "merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-02"))
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["review"])
+        self.assertNotEqual(data["origin"], new)
+        self.assertIn(f"기준점 {data['origin']}부터", data["actions"][0]["say"])
+        log = self.git("log", "--format=%s", f"{data['origin']}..HEAD")
+        self.assertIn("01 구현", log)  # 먼저 합친 티켓도 리뷰에 든다
+        self.assertIn("git stash", data["actions"][0]["say"])  # 리뷰 서브에이전트 금지 명령
+
+    def test_hold_defers_progress_but_keeps_bookkeeping(self):
+        _, data = self.next("--hold")
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("미뤘어요" in w and "[claim]" in w for w in data["waiting"]))
+        self.status("01", "claimed")
+        self.implement("01")
+        self.merge("ticket/feat-01")
+        _, data = self.next("--hold")
+        self.assertEqual(self.kinds(data), ["set-merged"])  # 이미 합친 것의 상태 기록은 미루지 않는다
+
+    def test_old_run_branches_do_not_widen_review(self):
+        self.status("01", "claimed")
+        self.implement("01")
+        self.merge("ticket/feat-01")
+        self.status("01", "done")  # 지난 실행이 닫음(브랜치는 남김)
+        self.status("02", "done")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.write("03", ticket("03", "ready-for-agent"))
+        self.base = self.commit("03 승인")
+        _, data = self.next()
+        self.assertEqual(data["origin"], self.base)  # 지난 실행이 갈라진 곳까지 거슬러 가지 않는다
+
+    def test_reopened_done_ticket_is_not_set_merged(self):
+        self.status("01", "claimed")
+        self.implement("01")
+        self.merge("ticket/feat-01")
+        self.status("01", "done")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.reapprove("01", "01 다시 열어 승인")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restart"])  # 지난 실행의 합치기를 이번 것으로 보지 않는다
+
+    def test_stale_even_after_implementer_merges_new_base(self):
+        self.status("01", "claimed")
+        wt = self.implement("01", finish=False)
+        self.reapprove("01", "01 다시 승인")
+        self.git("merge", "-q", "--no-edit", "-X", "ours", "spec/feat", cwd=wt)  # implementer가 통합 브랜치 끝을 합침
+        p = wt / ".scratch" / "feat" / "issues" / "01-t.md"
+        p.write_text(p.read_text(encoding="utf-8").replace("- [ ] 기준", "- [x] 기준"), encoding="utf-8")
+        self.commit("01 체크", cwd=wt)
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restart"])
+
+    def test_hold_defers_final_report(self):
+        self.status("01", "done")
+        self.status("02", "done")
+        _, data = self.next("--hold")
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("[report]" in w for w in data["waiting"]))
+
+    def test_base_off_first_parent_line_exit_2(self):
+        self.status("01", "claimed")
+        self.implement("01")
+        self.base = self.git("rev-parse", "--short", "ticket/feat-01")  # 통합 브랜치 줄기에 없는 커밋
+        run, _ = self.next()
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("줄기", run.stderr + run.stdout)
+
+    def test_origin_note_and_override(self):
+        first = self.base
+        self.write("02", ticket("02", "claimed"))
+        self.status("01", "claimed")
+        self.implement("01")
+        self.implement("02")
+        self.reapprove("02", "02 다시 승인")
+        _, data = self.next()
+        self.assertEqual(data["origin_note"], "티켓 01, 02 브랜치가 갈라진 곳")
+        run, data = self.next("--origin", first)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(data["origin"], self.git("rev-parse", "--short", first))
+        self.assertEqual(data["origin_note"], "--origin으로 정함")
+        self.git("tag", "-a", "-m", "처음 승인", "first-approval", first)
+        run, data = self.next("--origin", "first-approval")  # annotated tag도 커밋으로 푼다
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(data["origin"], self.git("rev-parse", "--short", first))
+        self.assertEqual(self.next("--origin", self.git("rev-parse", "--short", "ticket/feat-01"))[0].returncode, 2)  # 줄기 밖
+
+    def test_abandoned_run_needs_origin(self):
+        self.status("01", "claimed")
+        self.implement("01")
+        self.merge("ticket/feat-01")
+        self.status("01", "merged")  # 지난 실행을 done 없이 버림(브랜치 남음)
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.write("02", ticket("02", "ready-for-agent"))
+        self.base = self.commit("새 실행 승인")
+        _, data = self.next()
+        self.assertNotEqual(data["origin"], self.base)  # 구조로는 구별할 수 없다(그래서 어느 브랜치 때문인지 보인다)
+        self.assertIn("01", data["origin_note"])
+        _, data = self.next("--origin", self.base)
+        self.assertEqual(data["origin"], self.git("rev-parse", "--short", self.base))
+
+    def test_reopen_commit_is_not_a_close(self):
+        self.status("02", "done")  # 지난 일: 02를 닫음(01 브랜치보다 먼저)
+        self.status("01", "claimed")
+        self.implement("01")
+        self.merge("ticket/feat-01")
+        self.status("01", "merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        self.write("02", ticket("02", "claimed"))
+        self.base = self.commit("02 다시 열기: done 줄을 지우기만")
+        _, data = self.next()
+        self.assertEqual(data["origin_note"], "티켓 01 브랜치가 갈라진 곳")  # done을 지운 커밋은 닫은 커밋이 아니다
+
     def test_text_output(self):
         run = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(self.feature), "--base", self.base,
                               "--branch", "spec/feat", "--wt-root", str(self.wt)], capture_output=True, text=True,

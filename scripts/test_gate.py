@@ -106,6 +106,22 @@ class Gate(unittest.TestCase):
         self.assertEqual(data["red"], {"02": "빨강", "03": "막음", "05": "확인 없음"})
         self.assertEqual(self.gate("--red", "--tickets", "09")[0], 2)
 
+    def test_reapprove_checks_named_blocked_ticket(self):
+        (self.repo / "feat.py").write_text('print("OLD")\n', encoding="utf-8")
+        self.write("01-a.md", ticket("01", "merged", ["python ok.py => 0, OK"]))
+        self.write("02-b.md", ticket("02", "blocked", ["python feat.py => 0, NEW", "python ok.py => 0, OK"]))
+        self.write("03-c.md", ticket("03", "blocked", ["python feat.py => 0, NEVER"]))
+        self.assertEqual(self.gate("--red")[1]["red"], {})  # 기본은 그대로 BLOCKED를 보지 않는다
+        code, data, run = self.gate("--red", "--reapprove", "02")
+        self.assertEqual(code, 0, run.stdout + run.stderr)
+        self.assertEqual(data["red"], {"02": "빨강"})  # 이름 준 BLOCKED만 본다(03은 아님)
+        code, data, run = self.gate("--witness", self.proto({"feat.py": 'print("NEW")\n'}), "--reapprove", "02")
+        self.assertEqual(code, 0, run.stdout + run.stderr)
+        self.assertEqual(data["tickets"], ["01", "02"])
+        self.assertEqual(self.gate("--red", "--reapprove", "01")[0], 2)  # BLOCKED가 아닌 티켓은 입력 오류
+        self.assertEqual(self.gate("--reapprove", "02")[0], 2)  # --red·--witness 없이 쓰면 거부
+        self.assertEqual(self.gate("--red", "--tickets", "01", "--reapprove", "02")[0], 2)  # --tickets에 없는 번호는 입력 오류
+
     # --witness: 시험 구현을 덮어쓴 복사본에서 모든 확인이 함께 되는지
     def proto(self, files: dict[str, str]) -> str:
         d = Path(tempfile.mkdtemp(prefix="proto-"))  # 부를 때마다 새 폴더(앞 경우의 파일이 섞이지 않게)
