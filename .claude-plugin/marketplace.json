@@ -3,6 +3,6 @@
   "owner": { "name": "local" },
   "description": "이 PC 전용 로컬 마켓플레이스",
   "plugins": [
-    { "name": "pmstack", "source": "./", "version": "0.2.0", "description": "pstack + mattpocock skills 합본" }
+    { "name": "pmstack", "source": "./", "version": "0.2.2", "description": "pstack + mattpocock skills 합본" }
   ]
 }
