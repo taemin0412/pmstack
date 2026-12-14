@@ -60,22 +60,75 @@ def rewrite_skill(skill_md: Path, new_name: str, rewrite: dict, overlay: str | N
     skill_md.write_text(f"---\n{head}\n---\n{body}", encoding="utf-8", newline="\n")
 
 
+def load_overlays(table: dict) -> dict[str, str]:
+    """덧붙임 표: 이름 → 파일 하나 또는 여러 개. 여러 개면 적힌 순서대로 위에서부터 붙는다."""
+    loaded: dict[str, str] = {}
+    for name, value in table.items():
+        paths = [value] if isinstance(value, str) else value
+        if not isinstance(paths, list) or not paths:
+            sys.exit(f"덧붙임 값이 비었거나 모양이 틀림: {name}")
+        if len(set(paths)) != len(paths):
+            sys.exit(f"같은 덧붙임 파일을 두 번 적음: {name}")
+        parts = []
+        for p in paths:
+            if not (ROOT / p).is_file():
+                sys.exit(f"덧붙임 파일이 없음: {p} ({name})")
+            text = (ROOT / p).read_text(encoding="utf-8").strip()
+            if not text:
+                sys.exit(f"덧붙임 파일이 비었음: {p}")
+            if re.search(r"(?<![a-z])pstack:", text):
+                sys.exit(f"덧붙임에 pstack: 이 들어 있음(pmstack: 으로 쓴다): {p}")
+            parts.append(text)
+        loaded[name] = "\n\n".join(parts)
+    return loaded
+
+
+def prepend_after_frontmatter(path: Path, overlay: str) -> None:
+    text = path.read_text(encoding="utf-8")
+    m = FRONTMATTER.match(text)
+    if not m:
+        sys.exit(f"머리말(---) 없음: {path}")
+    path.write_text(text[:m.end()] + overlay + "\n\n" + text[m.end():], encoding="utf-8", newline="\n")
+
+
 def main() -> None:
     manifest = json.loads((ROOT / "manifest.json").read_text(encoding="utf-8"))
+
+    # ── 결과물을 지우기 전에 할 수 있는 검사는 모두 여기서 한다(실패해도 skills/가 그대로 남게) ──
+    found = {src_name: find_skills(source) for src_name, source in manifest["sources"].items()}
+    for src_name, source in manifest["sources"].items():
+        for missing in set(source["exclude"]) | set(source["rename"]):
+            if missing not in found[src_name]:
+                sys.exit(f"{src_name}: manifest에 적힌 스킬이 원본에 없음: {missing}")
+
+    overlays = load_overlays(manifest["overlays"])
+    agent_overlays = load_overlays(manifest.get("agent_overlays", {}))
+    handwritten = {Path(rel).name for rel in manifest["handwritten"]}
+    targets = {
+        source["rename"].get(n, n)
+        for src_name, source in manifest["sources"].items()
+        for n in found[src_name]
+        if n not in source["exclude"]
+    }
+    if set(overlays) & handwritten:
+        sys.exit("직접 쓴 스킬에는 덧붙임을 달 수 없음(src/ 파일을 직접 고친다): " + ", ".join(sorted(set(overlays) & handwritten)))
+    if missing_targets := sorted(set(overlays) - targets):
+        sys.exit(
+            "덧붙임을 붙일 스킬이 결과물에 없음: " + ", ".join(missing_targets)
+            + "\n원본(vendor)에서 스킬 이름이 바뀌었거나 빠졌는지 보고, manifest.json의 overlays 이름을 새 이름으로 고친다."
+        )
+    if missing_agents := sorted(a for a in agent_overlays if not (ROOT / manifest["agents"] / f"{a}.md").exists()):
+        sys.exit("덧붙임을 붙일 에이전트가 원본에 없음: " + ", ".join(missing_agents))
+
     out = ROOT / "skills"
     if out.exists():
         shutil.rmtree(out)
     out.mkdir()
-
-    overlays = {k: (ROOT / v).read_text(encoding="utf-8") for k, v in manifest["overlays"].items()}
     made: dict[str, str] = {}
     renamed: dict[str, str] = {}
 
     for src_name, source in manifest["sources"].items():
-        skills = find_skills(source)
-        for missing in set(source["exclude"]) | set(source["rename"]):
-            if missing not in skills:
-                sys.exit(f"{src_name}: manifest에 적힌 스킬이 원본에 없음: {missing}")
+        skills = found[src_name]
         for name, folder in skills.items():
             if name in source["exclude"]:
                 continue
@@ -110,6 +163,8 @@ def main() -> None:
     shutil.copytree(ROOT / manifest["agents"], agents)
     for a in agents.glob("*.md"):
         a.write_text(apply_rewrite(a.read_text(encoding="utf-8"), manifest["sources"]["pstack"]["rewrite"]), encoding="utf-8", newline="\n")
+    for name, text in agent_overlays.items():
+        prepend_after_frontmatter(agents / f"{name}.md", text)
 
     # 점검: 모든 스킬 머리말의 name이 폴더 이름과 같은지, description이 있는지
     for skill_md in sorted(out.glob("*/SKILL.md")):
@@ -119,6 +174,14 @@ def main() -> None:
             sys.exit(f"머리말 name이 폴더와 다름: {skill_md}")
         if not re.search(r"^description:", head.group(1), re.M):
             sys.exit(f"description 없음: {skill_md}")
+
+    # 덧붙임이 실제로 결과물에 들어갔는지 검사한다(관문 한 줄이 빠지면 관문이 안 열린다)
+    for name, text in overlays.items():
+        if text not in (out / name / "SKILL.md").read_text(encoding="utf-8"):
+            sys.exit(f"덧붙임이 결과물에 안 들어감: {name}")
+    for name, text in agent_overlays.items():
+        if text not in (agents / f"{name}.md").read_text(encoding="utf-8"):
+            sys.exit(f"덧붙임이 에이전트에 안 들어감: {name}")
 
     # pstack 원본 이름(pstack:)이 결과물에 남았는지 검사한다
     left = [str(f.relative_to(ROOT)) for f in list(out.rglob("*.md")) + list(agents.glob("*.md")) if re.search(r"(?<![a-z])pstack:", f.read_text(encoding="utf-8"))]

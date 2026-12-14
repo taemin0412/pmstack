@@ -3,6 +3,14 @@ name: to-tickets
 description: Break a plan, spec, or the current conversation into a set of tracer-bullet tickets, each declaring its blocking edges, published to the configured tracker (edges as text in one file per ticket locally, or native blocking links on a real tracker).
 disable-model-invocation: true
 ---
+> **pmstack 덧붙임 (티켓 양식)**: 아래 티켓 양식(로컬 파일·이슈 둘 다)에 네 칸을 **꼭** 넣는다.
+> - **확인 방법:** 이 티켓이 됐는지 볼 명령과 기대 결과(종료 코드 포함). 예: `npm test -- cart` → 종료 코드 0, `3 passed`이고 `failed` 없음. 화면이면 "앱을 띄워 장바구니에 2개 담으면 합계가 2개로 보인다". wide refactor의 중간 batch처럼 혼자서는 초록이 될 수 없는 티켓은 "기존 테스트 결과가 batch 전보다 나빠지지 않음"을 확인 방법으로 적는다.
+> - **테스트 경계:** 어디를 테스트할지. 예: "장바구니 합계 함수". 모르겠으면 "파일 하나: <파일 이름>"이라고 적는다.
+> - **분야:** 코드 / 트레이딩 / 문서 / 기타. 분야가 확인 방법의 모양을 정한다(코드는 명령과 출력, 트레이딩은 손으로 계산해 둔 값과 대조, 문서는 근거·링크 검수 항목).
+> - **되돌릴 수 없는 일:** 있음/없음. 돈이 오가는 동작, 외부 발행, 삭제가 들어가면 "있음"이고, 그 단계는 실행 전에 사람이 따로 승인한다.
+>
+> 4단계(Quiz the user)에서 티켓마다 이 네 칸도 보여 주고 사람이 승인하게 한다. 승인된 확인 방법은 구현 중에 바꾸지 않는다(`done-gate`가 이것을 그대로 돌린다). "파일 경로를 적지 말라"는 아래 규칙은 이 칸들에는 적용하지 않는다.
+
 
 # To Tickets
 

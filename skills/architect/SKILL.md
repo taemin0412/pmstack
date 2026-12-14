@@ -2,6 +2,8 @@
 name: architect
 description: "Sketch types, signatures, and module structure before code, then stay in the loop while implementation fills in. Use for /architect, 'architect this', 'design this', or non-trivial work where jumping to code would lock in the wrong shape."
 ---
+> **pmstack 덧붙임 (팬아웃 기본값)**: 모델 목록을 다 쓰지 않고 **처음 띄우는 runner 수만** 줄인다. 기본은 `arena`·`architect`는 서로 다른 계열 모델 2개, `interrogate`는 서로 다른 계열 3개다(목록 앞쪽부터). 그 밖의 규칙(결과가 크게 갈리면 평균 내지 말고 다시 짜서 돌리기, 설계 방향이 여럿이면 runner 늘리기, 같은 모델 여러 번 쓰기 조건, 심판 고르기)은 아래 원래 지시를 그대로 따른다. 사용자가 "전부", "4개", 모델 이름을 직접 말하면 아래 원래 목록대로 한다.
+
 
 # Architect
 

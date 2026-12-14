@@ -44,17 +44,26 @@
     }
   },
   "handwritten": [
-    "src/guide"
+    "src/guide",
+    "src/done-gate"
   ],
   "overlays": {
-    "tdd": "overlays/tdd-cheap-first.md",
+    "tdd": ["overlays/tdd-cheap-first.md", "overlays/tdd-evidence.md"],
     "swarm": "overlays/game-load.md",
-    "arena": "overlays/game-load.md",
+    "arena": ["overlays/game-load.md", "overlays/fanout-default.md"],
+    "architect": "overlays/fanout-default.md",
     "thermos": "overlays/game-load.md",
-    "interrogate": "overlays/game-load.md",
-    "setup-pstack": "overlays/setup-pstack-note.md"
+    "interrogate": ["overlays/game-load.md", "overlays/fanout-default.md"],
+    "setup-pstack": "overlays/setup-pstack-note.md",
+    "grilling": "overlays/grilling-cap.md",
+    "to-tickets": "overlays/tickets-evidence.md",
+    "implement": "overlays/implement-gate.md",
+    "implement-spec": "overlays/implement-spec-gate.md"
   },
   "agents": "vendor/pstack/agents",
+  "agent_overlays": {
+    "poteto-agent": "overlays/poteto-agent-path.md"
+  },
   "guide_references": {
     "poteto-help.md": {
       "source": "pstack",

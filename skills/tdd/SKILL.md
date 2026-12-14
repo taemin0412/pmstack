@@ -4,6 +4,8 @@ description: Test-driven development. Use when the user wants to build features 
 ---
 > **pmstack 덧붙임 (pstack `tdd`에서 가져온 규칙)**: 테스트 경로가 분명하고 값쌀 때만 이 루프를 돈다. 테스트를 만들려면 큰 하네스, 깨지기 쉬운 목(mock), 느린 E2E, 운영 환경 상태가 필요하면 새 테스트를 억지로 만들지 말고 가장 가까운 다른 확인(실행해 보기, 기존 테스트, 로그)을 쓰고 그 이유를 말한다. 사용자가 TDD를 직접 요청했으면 이 제한보다 요청이 먼저다.
 
+> **pmstack 덧붙임 (pstack `tdd`에서 가져온 증거 규칙)**: 끝나면 결과가 아니라 증거로 보고한다. 고치기 전에 실패한 테스트 이름과 그 실패 내용(assertion 문장이 아니라 assertion의 diff)을 인용하고, 고친 뒤 통과한 실행을 적는다. 실패를 먼저 보이지 못했으면 이유와 대신 쓴 가장 가까운 확인을 적는다. 아래에서 테스트 경계(seam)를 사람과 정하라고 하지만, 사람 없이 도는 서브에이전트라면(부모 프롬프트가 그렇게 말해 줌) 티켓의 "테스트 경계" 칸을 쓰고, 그 칸도 없으면 스스로 정해 보고에 적는다. 완료 관문(`done-gate`)은 이 스킬이 아니라 `implement`·`implement-spec`이 티켓 전체가 끝났을 때 부른다.
+
 
 # Test-Driven Development
 
