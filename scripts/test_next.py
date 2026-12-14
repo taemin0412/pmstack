@@ -203,6 +203,17 @@ class Next(unittest.TestCase):
         self.assertNotIn("worktree add", cmds)  # 리뷰 보고가 생기기 전에는 fixer 길을 내지 않음
         self.assertNotIn("done", cmds)
 
+    def test_review_gate_includes_earlier_done_tickets(self):
+        self.status("01", "done")  # 앞선 실행에서 끝난 티켓
+        self.status("02", "claimed")
+        self.implement("02")
+        self.merge("ticket/feat-02")
+        self.status("02", "merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-02"))
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["review"])
+        self.assertIn("--tickets 01,02 --base", "\n".join(data["actions"][0]["commands"]))
+
     def test_review_report_offers_fix_or_close(self):
         self.all_merged()
         self.wt.mkdir(exist_ok=True)

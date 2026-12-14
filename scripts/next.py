@@ -301,7 +301,7 @@ def plan(s: State) -> dict:
             waiting.append(f"{t.id}: implementer 진행 중(worktree 있음, 브랜치 {branch}에 아직 커밋 없음). 보고를 기다려요. "
                            f"이 세션에서 띄운 기록이 없을 때만 {q(s.wt_root / f'{s.name}-{t.id}.implementer.md')}로 띄워요")
     for tid, missing in front["waiting"].items():
-        waiting.append(f"{tid}: {', '.join(missing)}이 합쳐지기를 기다려요")
+        waiting.append(f"{tid}: 먼저 합쳐질 티켓을 기다려요({', '.join(missing)})")
 
     if cleanup:
         actions.append(Action("cleanup", "끝난(또는 BLOCKED) 티켓의 worktree를 정리해요(브랜치는 남겨요). 추적 안 되는 파일 때문에 "
@@ -380,7 +380,8 @@ def plan(s: State) -> dict:
     rnd = "-".join(merged)  # 이번 차례에 합친 티켓. 옛 차례의 리뷰 기록과 섞이지 않게 이름에 붙인다
     review = f"review/{s.name}-fix-{rnd}"
     rwt = s.wt(f"fix-{rnd}")
-    close = ([s.gate_cmd(merged + [t.id for t in s.tickets if t.status == "done"])]
+    gate_all = s.gate_cmd(sorted(merged + [t.id for t in s.tickets if t.status == "done"]))  # 앞서 끝난 티켓이 깨지지 않았는지도 본다
+    close = ([gate_all]
              + s.set_status(merged, "done", f"{s.name} {','.join(merged)} done"))
     report = s.wt_root / f"{s.name}-review-{rnd}.md"
     if not s.sha(review) and not report.is_file():
@@ -393,7 +394,7 @@ def plan(s: State) -> dict:
             + f" 보고를 {q(report)}에 저장해요. 리뷰 서브에이전트에게는 읽기만 시키고, 이 통합 브랜치 폴더에서 "
             "`git stash`·`reset`·`checkout`·`clean`·`commit`을 하지 말라고(실험은 저장소 밖 복사본에서) 지시문에 적어요. "
             "저장한 뒤 next.py를 다시 돌리면 고칠 길(fix)과 닫는 길(close)이 나와요",
-            [s.gate_cmd(merged)], merged))
+            [gate_all], merged))
         return done("review")
     if not s.sha(review):
         brief = s.wt_root / f"{s.name}-fix-{rnd}.fixer.md"
