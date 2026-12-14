@@ -252,10 +252,15 @@ class Next(unittest.TestCase):
 
     def test_all_done(self):
         self.status("01", "done")
-        self.status("02", "done")
+        self.status("02", "resolved")
         _, data = self.next()
         self.assertEqual(data["phase"], "done")
-        self.assertEqual(self.kinds(data), [])
+        self.assertEqual(self.kinds(data), ["report"])  # 끝: 멈추지 않고 결정용 요약을 낸다
+        report = data["actions"][0]
+        self.assertIn("결정용 요약", report["say"])
+        self.assertIn("git log --oneline", "\n".join(report["commands"]))
+        self.assertIn("--tickets 01,02", "\n".join(report["commands"]))
+        self.assertIn("feat-trail.tsv", report["say"])  # 결정 기록 위치
 
     def test_stale_review_of_another_round_is_ignored(self):
         self.wt.mkdir(exist_ok=True)
@@ -321,6 +326,14 @@ class Next(unittest.TestCase):
         self.assertIn("01", human)
         self.assertIn("02", human)  # 01에 막힘
         self.assertEqual(data["phase"], "human")
+        self.assertNotIn("report", self.kinds(data))  # 만든 것이 없으면 끝 요약도 없다
+
+    def test_no_tickets_exit_2(self):
+        for f in (self.feature / "issues").glob("*.md"):
+            f.unlink()
+        run, _ = self.next()
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("티켓", run.stderr)
 
     def test_wrong_branch_exit_2(self):
         self.git("checkout", "-q", "-b", "other")

@@ -1,6 +1,6 @@
 """관문: 티켓의 ```check 명령과 명세의 ```smoke 조합을 실제로 돌려 판정한다.
 
-사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke | --tagged-smoke | --red | --witness <폴더>] [--cwd <저장소>] [--timeout 초] [--json]
+사용: python -I -X utf8 gate.py <기능 폴더> [--tickets 01,03] [--no-smoke | --tagged-smoke | --red | --witness <폴더> [--preview <명령>]...] [--cwd <저장소>] [--timeout 초] [--json]
 - 고르는 티켓: --tickets를 주면 그 티켓들, 안 주면 합쳐진 티켓(merged, done) 전부.
 - 명세(<기능 폴더>/spec.md)의 ```smoke 블록: `python pnl.py a.csv {--detail} {--sort pnl} => 0`처럼
   {…}로 묶은 부분을 넣고 빼는 모든 조합(최대 64개)을 돌린다.
@@ -11,7 +11,8 @@
 - --red: 구현 전 빨간 확인(안 끝난 티켓의 check가 이미 다 통과하면 사람이 볼 일).
 - --witness <폴더>: 증인 검사. 작업 트리 복사본(.git·무시 파일 포함 통째로)에 <폴더>의 시험 구현 파일을 같은 경로로 덮어쓰고, 고른 티켓
   (기본: BLOCKED 아닌 전부)의 check·smoke를 함께 돌린다. 통과하면 그 확인들은 함께 될 수 있다. 작업 트리는 그대로다.
-  티켓·명세와 (git이면) 커밋 안 된 파일은 덮어쓰지 않는다.
+  티켓·명세와 (git이면) 커밋 안 된 파일은 덮어쓰지 않는다. --preview "<명령>"(여러 번)은 그 복사본에서 돌린 출력을
+  판정과 무관하게 보여 준다(티켓 승인 때 "이렇게 나올 거예요" 미리보기).
 --red의 종료 코드: 모든 티켓이 빨강·면제면 0, 아니면 1, 입력 오류 2.
 판정과 종료 코드: 통과 0 / 실패 1 / BLOCKED 2 (위험 명령, BLOCKED 티켓, 확인 없음, 입력 오류 → 사람이 볼 일).
 """
@@ -65,7 +66,8 @@ def decode(data: bytes) -> str:
         return data.decode(encoding, errors="replace")
 
 
-def run(result: Result, cwd: Path, timeout: float) -> None:
+def run(result: Result, cwd: Path, timeout: float, head: int = 0) -> None:
+    """head가 있으면 출력의 앞 head자를 남기고 잘렸다고 적는다(미리보기). 없으면 판정용으로 끝 2000자."""
     reason = danger_reason(result.command)
     if reason:
         result.refused, result.output = True, f"돌리지 않음: {reason}"
@@ -86,7 +88,7 @@ def run(result: Result, cwd: Path, timeout: float) -> None:
         return
     result.exit = proc.returncode
     out = decode(proc.stdout or b"") + decode(proc.stderr or b"")
-    result.output = out[-2000:]
+    result.output = (out[:head] + (f"\n…(잘림: 전체 {len(out)}자 중 앞 {head}자)" if len(out) > head else "")) if head else out[-2000:]
     result.passed = proc.returncode == result.exit_expected and (result.expect is None or result.expect in out)
 
 
@@ -296,7 +298,8 @@ def uncommitted(src: Path) -> set[str]:
     return names
 
 
-def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float) -> dict:
+def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cwd: Path | None, timeout: float,
+            previews: list[str] | None = None) -> dict:
     """증인 검사: 시험 구현으로 모든 확인을 함께 통과시킬 수 있는지 작업 트리 복사본에서 본다."""
     src = (cwd or repo_root(feature_dir(folder).resolve())).resolve()
     try:
@@ -333,7 +336,17 @@ def witness(folder: Path, proto: Path, picked: list[str] | None, smoke: bool, cw
                 shutil.copy2(p, copy / rel)
         except (OSError, shutil.Error) as e:
             raise GateError(f"작업 트리를 복사하지 못했어요: {e}")
+        shows = [Result("preview", c, 0, None) for c in previews or []]  # 판정에 들지 않는 미리보기: 시험 구현이 실제로 찍는 것
+        if shows:  # check가 만든 파일이 섞이지 않게 따로 복사해 먼저 돌린다
+            look = tmp / "preview"
+            try:
+                shutil.copytree(copy, look, symlinks=True)
+            except (OSError, shutil.Error) as e:
+                raise GateError(f"미리보기용 복사본을 만들지 못했어요: {e}")
+            for r in shows:
+                run(r, look, timeout, head=6000)
         data = gate(copy / folder_rel, picked, smoke, copy, timeout)
+        data["previews"] = [{"command": r.command, "exit": r.exit, "refused": r.refused, "output": r.output} for r in shows]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     data["cwd"] = f"{src}의 복사본"
@@ -396,6 +409,12 @@ def text_report(data: dict) -> str:
         lines.append(f"smoke 기다림(티켓이 아직 안 합쳐짐): {line}")
     if not data["results"]:
         lines.append("돌릴 확인이 없어요")
+    for pv in data.get("previews", []):
+        state = "막음" if pv["refused"] else "실행 못 함" if pv["exit"] is None else f"종료 {pv['exit']}"
+        lines.append(f"미리보기(시험 구현이 찍은 것, 판정과 무관) {pv['command']} → {state}")
+        lines += [f"    {l}" for l in pv["output"].rstrip().splitlines()]
+        if pv["refused"] or pv["exit"] != 0:
+            lines.append("    ↑ 미리보기가 정상으로 끝나지 않았어요. 이 출력을 \"이렇게 나올 거예요\"로 보여 주지 말아요")
     if "witness" in data and data["verdict"] == "실패":
         lines.append("시험 구현을 고쳐도 위 확인들을 함께 통과시킬 수 없으면, 실패한 확인과 통과한 확인이 서로 모순일 수 있어요. "
                      "기대 파일을 시험 구현에 맞춰 고치지 말고 사람에게 물어요")
@@ -418,9 +437,14 @@ def main() -> None:
                    help="구현 전 빨간 확인: 안 끝난 티켓(또는 --tickets)마다 check가 실패하는지. 빨강·면제만이면 종료 0, 아니면 1")
     p.add_argument("--witness", type=Path, metavar="폴더",
                    help="증인 검사: 시험 구현 파일을 같은 경로로 덮어쓴 복사본에서 확인을 함께 돌림(기본: BLOCKED 아닌 티켓 전부)")
+    p.add_argument("--preview", action="append", metavar="명령",
+                   help="--witness와 함께: 시험 구현 복사본에서 이 명령을 돌려 출력을 보여 줌(판정과 무관, 여러 번 가능)")
     p.add_argument("--json", action="store_true")
     a = p.parse_args()
     picked = [T.norm_id(x) for x in a.tickets.split(",") if x.strip()] if a.tickets else None
+    if a.preview and not a.witness:
+        print("판정: BLOCKED — --preview는 --witness와 함께만 써요", file=sys.stderr)
+        sys.exit(2)
     if (a.witness or a.red) and (a.base or a.tagged_smoke) or (a.witness and a.red):
         print("판정: BLOCKED — --red·--witness는 서로, 그리고 --base·--tagged-smoke와 함께 쓰지 않아요", file=sys.stderr)
         sys.exit(2)
@@ -436,7 +460,7 @@ def main() -> None:
         sys.exit(0 if data["verdict"] == "빨강" else 1)
     try:
         if a.witness:
-            data = witness(a.folder, a.witness, picked, not a.no_smoke, a.cwd, a.timeout)
+            data = witness(a.folder, a.witness, picked, not a.no_smoke, a.cwd, a.timeout, a.preview)
         else:
             data = gate(a.folder, picked, not a.no_smoke, a.cwd, a.timeout, a.base, a.tagged_smoke)
     except (GateError, SystemExit) as e:  # 입력·확인 방법 고장은 사람이 볼 일(BLOCKED)

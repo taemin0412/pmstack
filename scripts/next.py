@@ -72,6 +72,8 @@ class State:
         self.tip = out(self.repo, "rev-parse", "--short", "HEAD")
         self.wt_root = Path(a.wt_root).resolve() if a.wt_root else self.repo.parent / f"{self.repo.name}.wt"
         self.tickets = T.load(self.feature)
+        if not self.tickets:
+            raise NextError(f"티켓이 없어요: {self.feature}")
         errors, _ = T.check(self.tickets)
         if errors:
             raise NextError("tickets check 오류: " + "; ".join(errors))
@@ -257,6 +259,17 @@ def plan(s: State) -> dict:
     # 5. 모두 합쳐짐: 통합 관문 → 리뷰 → 리뷰 수정 → 닫기
     merged = [t.id for t in s.tickets if t.status == "merged"]
     if not merged:
+        finished = [t.id for t in s.tickets if t.status in T.SATISFIED]
+        if finished:  # 만든 것이 있을 때만 끝 요약(전부 BLOCKED면 사람이 볼 일만 남는다)
+            reviews = sorted(s.wt_root.glob(f"{s.name}-review-*.md"), key=lambda p: p.stat().st_mtime)
+            where = [f"결정 기록 {q(s.wt_root / f'{s.name}-trail.tsv')}"] + ([f"리뷰 보고 {q(reviews[-1])}"] if reviews else [])
+            actions.append(Action(
+                "report",
+                "끝났어요. 사람에게 결정용 요약을 보고해요(질문이 아니라 보고. 날것의 로그는 붙이지 않고 위치만): 사용자의 목표 한 줄, "
+                "만든 것(티켓마다 한 줄), 실제 출력 핵심(아래 관문 결과와 프로그램을 돌린 결과 몇 줄), 리뷰에서 고친 것·남긴 것, "
+                f"사람이 볼 일(BLOCKED·결정할 것), 원본 위치(통합 브랜치 {s.branch}, {', '.join(where)}). "
+                "통합 브랜치를 main에 합치는 일은 사람이 해요",
+                [f"git log --oneline {s.base}..HEAD", f"git diff --stat {s.base}..HEAD", s.gate_cmd(finished)], finished))
         return done("human" if human else "done")
     rnd = "-".join(merged)  # 이번 차례에 합친 티켓. 옛 차례의 리뷰 기록과 섞이지 않게 이름에 붙인다
     review = f"review/{s.name}-fix-{rnd}"

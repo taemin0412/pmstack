@@ -133,6 +133,37 @@ class Gate(unittest.TestCase):
         self.assertEqual(code, 1, run.stdout)
         self.assertIn("모순", self.gate("--witness", self.proto({"feat.py": 'print("NEW")\n'}), json_out=False)[2].stdout)
 
+    def test_witness_preview_shows_prototype_output_without_judging(self):
+        (self.repo / "feat.py").write_text('print("OLD")\n', encoding="utf-8")
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python feat.py => 0, NEW"]))
+        proto = self.proto({"feat.py": 'import sys\nprint("NEW REPORT", *sys.argv[1:])\n'})
+        code, data, run = self.gate("--witness", proto, "--preview", "python feat.py --x", "--preview", "python ok.py => 3",
+                                    "--preview", "git push")
+        self.assertEqual(code, 0, run.stdout + run.stderr)  # 미리보기는 판정에 들지 않는다
+        self.assertEqual([p["command"] for p in data["previews"]], ["python feat.py --x", "python ok.py => 3", "git push"])
+        self.assertIn("NEW REPORT --x", data["previews"][0]["output"])
+        self.assertTrue(data["previews"][2]["refused"])
+        text = self.gate("--witness", proto, "--preview", "python feat.py --x", json_out=False)[2].stdout
+        self.assertIn("미리보기", text)
+        self.assertIn("    NEW REPORT --x", text)
+        self.assertEqual(self.gate("--preview", "python feat.py")[0], 2)  # --witness 없이는 못 씀
+
+    def test_preview_keeps_head_warns_on_failure_and_is_isolated(self):
+        self.write("01-a.md", ticket("01", "ready-for-agent", ["python count.py => 0, OK"]))  # check가 count.txt를 만든다
+        proto = self.proto({"long.py": 'for i in range(1000):\n    print("line", i)\n',
+                            "look.py": 'import pathlib\nprint("count", pathlib.Path("count.txt").exists())\n'})
+        code, data, run = self.gate("--witness", proto, "--preview", "python long.py", "--preview", "python look.py",
+                                    "--preview", "python slow.py", "--timeout", "2")
+        self.assertEqual(code, 0, run.stdout + run.stderr)
+        long_out, look_out, slow = data["previews"]
+        self.assertEqual(long_out["output"].splitlines()[0], "line 0")  # 머리 줄이 남는다
+        self.assertIn("잘림", long_out["output"][-60:])
+        self.assertIn("count False", look_out["output"])  # check가 만든 파일이 섞이지 않는다
+        text = self.gate("--witness", proto, "--preview", "python slow.py", "--timeout", "2", json_out=False)[2].stdout
+        self.assertIn("시간 초과", text)
+        self.assertNotIn("종료 None", text)
+        self.assertIn("보여 주지 말아요", text)
+
     def test_witness_refuses_bad_input(self):
         self.write("01-a.md", ticket("01", "ready-for-agent", ["python ok.py => 0, OK"]))
         for args, why in [((self.proto({".scratch/feat/issues/01-a.md": "x"}),), "티켓·명세"),
