@@ -26,11 +26,15 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I는 스크립트 폴더를 넣지 않는다
+from danger import danger_reason  # noqa: E402
+
 STATUSES = ("ready-for-agent", "claimed", "merged", "done", "blocked")
 SATISFIED = {"merged", "done", "resolved"}  # 뒤 티켓을 풀어 주는 상태
 FENCE = re.compile(r"^(?P<tick>`{3,})(?P<info>[^\r\n]*)\r?\n(?P<body>.*?)^(?P=tick)[ \t]*\r?$", re.M | re.S)
 FIELD = re.compile(r"^(?:\*\*)?(?P<key>Blocked by|Status|고칠 파일):(?:\*\*)?[ \t]*(?P<value>[^\r\n]*?)[ \t]*\r?$", re.M)
 STATUS_LINE = re.compile(r"^(?P<pre>(?:\*\*)?Status:(?:\*\*)?[ \t]*)(?P<value>[^\r\n]*?)(?P<post>[ \t]*\r?)$", re.M)
+SMOKE_TAG = re.compile(r"^@\d+(?:\s*,\s*\d+)*\s+")
 BLOCKED_SECTION = re.compile(r"^##[ \t]+BLOCKED\b[^\r\n]*\r?$", re.M)
 CHECK_RESULT = re.compile(r"(?P<code>-?\d+)\s*(?:,\s*(?P<expect>.*))?")
 TICKET_FILE = re.compile(r"(?P<id>\d{2,})-.+\.md")
@@ -267,10 +271,34 @@ def check(tickets: list[Ticket]) -> tuple[list[str], list[str]]:
                 warnings.append(f"{where}: 고칠 파일 줄이 없어요(겹침을 알 수 없어요)")
             if t.checks is None:
                 warnings.append(f"{where}: ```check 블록이 없어요(관문이 명령을 모아 돌릴 수 없어요)")
+            for c in t.checks or []:
+                reason = danger_reason(c.command)
+                if reason:
+                    errors.append(f"{where}: check 블록에 돌리면 안 되는 명령이 있어요({reason}): {c.command}")
     cycle = find_cycle(tickets)
     if cycle:
         errors.append(f"막는 관계가 순환해요: {' → '.join(cycle)}")
     return errors, warnings
+
+
+def check_spec(folder: Path) -> list[str]:
+    """명세(spec.md)의 ```smoke 줄도 모양과 위험 명령을 본다. 관문이 돌리기 전에 미리 알린다."""
+    spec = (folder.parent if folder.name == "issues" else folder) / "spec.md"
+    if not spec.is_file():
+        return []
+    errors: list[str] = []
+    for fence in Doc(spec.read_text(encoding="utf-8-sig")).fences:
+        if fence.group("info").strip() != "smoke":
+            continue
+        for line in fence.group("body").splitlines():
+            line = SMOKE_TAG.sub("", line.strip())
+            problems: list[str] = []
+            for c in parse_checks([line], problems):
+                reason = danger_reason(re.sub(r"[{}]", "", c.command))
+                if reason:
+                    errors.append(f"spec.md smoke: 돌리면 안 되는 명령이 있어요({reason}): {c.command}")
+            errors += [f"spec.md smoke: {p}" for p in problems]
+    return errors
 
 
 def set_status(tickets: list[Ticket], ticket_id: str, status: str) -> str:
@@ -331,6 +359,7 @@ def main() -> None:
         show(o, a.json, "\n".join(lines))
     elif a.command == "check":
         errors, warnings = check(tickets)
+        errors += check_spec(a.folder)
         show({"errors": errors, "warnings": warnings}, a.json,
              "\n".join([f"오류: {e}" for e in errors] + [f"경고: {w}" for w in warnings]) or "문제 없음")
         if errors:

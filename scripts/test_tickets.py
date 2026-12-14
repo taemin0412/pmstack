@@ -222,6 +222,24 @@ class Tickets(unittest.TestCase):
         self.assertEqual(run.returncode, 1)
         self.assertIn("=>", run.stdout)
 
+    def test_check_rejects_dangerous_check_command(self):
+        self.write("01-a.md", ticket("01", "가", checks=["git push origin main => 0", "python ok.py => 0"]))
+        self.write("02-b.md", ticket("02", "나", status="done", checks=["rm -rf build => 0"]))
+        run = self.run_tool("check")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("01", run.stdout)
+        self.assertIn("git push", run.stdout)
+        self.assertNotIn("02(", run.stdout)  # 이미 닫힌 티켓은 다시 돌지 않으니 따지지 않는다
+
+    def test_check_rejects_dangerous_smoke_command(self):
+        self.write("01-a.md", ticket("01", "가", checks=["python ok.py => 0"]))
+        (self.feature / "spec.md").write_text("```smoke\n@01 git push origin main => 0\npython ok.py {--x} => 0\n```\n",
+                                              encoding="utf-8")
+        run = self.run_tool("check")
+        self.assertEqual(run.returncode, 1, run.stdout)
+        self.assertIn("smoke", run.stdout)
+        self.assertIn("git push", run.stdout)
+
     def test_missing_folder_is_an_error(self):
         run = self.run_tool("list", folder=Path(self.tmp.name) / "없음")
         self.assertNotEqual(run.returncode, 0)

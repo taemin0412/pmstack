@@ -7,14 +7,15 @@ disable-model-invocation: true
 > - implementer 서브에이전트를 띄울 때 프롬프트에 적는다: "너는 서브에이전트다. 기준 커밋은 <통합 브랜치 커밋>이다. 티켓의 확인 방법과 테스트 경계를 쓰고 사람에게 묻지 않는다."
 > - implementer는 통합 브랜치 끝을 자기 브랜치에 merge한 **뒤**, 보고하기 **전에** Skill 도구로 `done-gate`를 부르고 판정과 증거를 보고에 넣는다. BLOCKED면 이유·명령·출력 핵심·(있으면) 사람에게 물을 질문까지 보고한다.
 > - 부모는 BLOCKED 보고를 받으면 그 내용을 원래 티켓에 `## BLOCKED` 절로 적고, 그 티켓을 합치지 않으며 **다시 띄우지 않는다**. 그 티켓에 막힌 티켓도 시작하지 않는다. 이 티켓들은 "남은 일"로 보고 나머지 frontier를 계속한다.
-> - BLOCKED가 아닌 티켓이 모두 끝나면 아래 7단계로 간다. 통합 관문(`done-gate`)은 **합친 티켓들의 확인 방법만** 함께 돌리고, 리뷰 수정을 합친 뒤 한 번 더 돌린다. 통합 관문이 BLOCKED면 8단계로 가지 않고 사람에게 보고한다.
+> - BLOCKED가 아닌 티켓이 모두 끝나면 아래 7단계로 간다. 통합 관문(`done-gate`)은 **합친 티켓들의 확인 방법**(로컬 티켓이면 명세의 smoke 조합 포함)만 함께 돌리고, 리뷰 수정을 합친 뒤 한 번 더 돌린다. 통합 관문이 BLOCKED면 8단계로 가지 않고 사람에게 보고한다.
 > - 8단계에서 BLOCKED 티켓과 그것에 막힌 티켓은 닫지 않고, 마지막 보고에 "사람이 볼 일"로 따로 적는다.
 >
 > **로컬 티켓이면 도구를 쓴다.** pmstack 도구 `scripts/tickets.py`(이 스킬 폴더 기준 `../../scripts/tickets.py`, `python -I -X utf8`로 실행)로 그래프를 다룬다. 말로 세지 않는다.
-> - 1단계에서 `<기능 폴더> check`를 돌린다. 오류가 있으면 시작하지 않고 사람에게 알린다.
+> - 1단계에서 `<기능 폴더> check`를 돌린다. 오류(위험 명령이 든 check 블록 포함)가 있으면 시작하지 않고 사람에게 알린다. 이때 통합 브랜치 끝 커밋을 **승인 커밋**으로 적어 둔다(티켓과 명세의 확인 방법을 사람이 승인한 때). 아래 관문 명령에 모두 `--base <승인 커밋>`을 붙인다. 사람이 확인 방법을 바꾸라고 승인하면(BLOCKED 답변 등) 그 변경만 통합 브랜치에 커밋하고, 그 커밋을 새 승인 커밋으로 쓴다.
 > - frontier는 `frontier`로 구한다(BLOCKED와 그 뒤에 막힌 티켓도 여기서 나온다). 띄우기 전에 `overlap`으로 같은 파일 짝을 보고, 있으면 merger가 충돌을 풀 것을 각오한다.
 > - 상태는 이렇게 바꾼다: implementer를 띄우기 **전에** `set-status <NN> claimed`, merger가 통합 브랜치에 합친 뒤 `merged`(이것이 뒤 티켓을 풀어 frontier를 넓힌다), 8단계에서 닫을 때 `done`. claimed·merged·done으로 바꾸면 **그 티켓 파일만 바로 통합 브랜치에 커밋**한다(`git commit -m "<NN> <상태>" -- <티켓 파일>`). 커밋하지 않고 두면 implementer가 같은 파일의 체크 표시를 고친 브랜치를 합칠 때 git이 거부한다. claimed 커밋 뒤의 통합 브랜치 끝을 implementer의 기준 커밋으로 준다.
-> - BLOCKED 기록을 붙일 때는 `set-status <NN> blocked`도 하되, 기록과 함께 커밋하지 않고 작업 트리에 남긴다(`done-gate` 4절). `## BLOCKED` 절이 있는 티켓은 도구가 다른 상태로 바꾸지 않는다.
+> - BLOCKED 기록을 붙일 때는 `set-status <NN> blocked`도 하되, 기록과 함께 커밋하지 않고 작업 트리에 남긴다(`done-gate` 4절). 이 기록은 작업 트리에만 있으니 통합 브랜치 폴더에서 `git reset --hard`, `git checkout -- .`, `git stash`, `git clean`을 쓰지 않는다. `## BLOCKED` 절이 있는 티켓은 도구가 다른 상태로 바꾸지 않는다.
+> - 관문 명령은 `scripts/gate.py`(같은 폴더)로 돌린다. implementer는 자기 worktree 안에서 done-gate로 `gate.py <기능 폴더> --tickets <NN> --no-smoke --cwd . --base <승인 커밋>`(기능 폴더도 worktree 안의 경로), 부모의 통합 관문은 `gate.py <기능 폴더> --tickets <지금까지 합친 번호 전부> --base <승인 커밋>`(그 티켓들의 check 전부 + 명세의 smoke 조합). 번호를 부모가 직접 넘겨야 누가 상태 줄을 되돌려도 빠지지 않는다. `--base`가 잡는 것은 check·smoke **줄**이 바뀌었거나 티켓 파일이 없어진 경우다. check가 부르는 확인 도구·기대 파일(`check_case.py`, `examples/*.expected.txt` 같은 것)의 변경은 잡지 못하므로, merger에게 합치기 전에 `git diff --stat <승인 커밋> <implementer 브랜치> -- <그 파일들>`을 보게 하고, 바뀌었으면 합치지 말고 BLOCKED로 사람에게 넘긴다. 판정·종료 코드(통과 0 / 실패 1 / BLOCKED 2)와 출력 핵심 줄을 done-gate 증거로 인용한다. BLOCKED(위험 명령, BLOCKED 티켓, check 없음, 합친 티켓 없음, 양식 오류, 확인 방법이 승인 때와 다름)는 고치지 말고 사람에게 넘긴다. 도구가 위험 명령을 막는 것은 안전띠일 뿐이니, 넣기 전 대조를 건너뛰지 않는다.
 > - implementer 프롬프트에 그 티켓의 ```` ```check ```` 명령을 넣어 done-gate가 그 명령을 돌리게 한다. 넣기 전에 위험 명령 대조를 한 번 더 한다. 되돌릴 수 없는 명령이 보이면 넣지 않고 사람에게 알린다.
 
 
