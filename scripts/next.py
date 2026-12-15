@@ -45,6 +45,7 @@ from prompt import guard_files  # noqa: E402
 
 PY = "python -I -X utf8"
 MAX_REWORK = 2  # 검수 실패 뒤 고쳐 다시 하는 횟수(done-gate의 "고치는 시도 2번")
+LAUNCH = ("start", "relaunch", "merge", "verify", "fix", "rework", "merge-review")  # --resume이면 띄운 기록을 무시하고 다시 내는 띄우기 할 일(review는 보고 저장 전까지 늘 나옴)
 HELD = ("claim", "start", "restart", "rework", "relaunch", "merge", "review", "fix", "merge-review", "close", "report")  # --hold 때 미루는 할 일
 ARTIFACTS = "__pycache__·*.pyc·빌드 결과 같은 산출물"
 STATUS_LINE = re.compile(r"^[\s*_-]*Status:")  # 낡음 판정에서 상태 줄은 빼고 비교
@@ -61,6 +62,19 @@ class Action:
     say: str
     commands: list[str]
     tickets: list[str] = field(default_factory=list)
+
+
+class Waits(list):
+    """기다리는 것 목록. 띄운 서브에이전트의 보고·판정을 기다리는 줄은 agent()로 넣어 표시한다
+    (--resume 안내는 이 표시로만 정한다: 문구에 기대지 않음). 막는 티켓·미룸·순서 기다림은 append()."""
+
+    def __init__(self):
+        super().__init__()
+        self.agents = False
+
+    def agent(self, *lines: str) -> None:
+        self.extend(lines)
+        self.agents = self.agents or bool(lines)
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -394,22 +408,22 @@ def status_field(text: str) -> str | None:
 
 def plan(s: State) -> dict:
     actions: list[Action] = []
-    waiting: list[str] = []
+    waiting = Waits()
     human: list[str] = []
     result = {"feature": s.rel, "branch": s.branch, "tip": s.tip, "base": s.base, "origin": s.origin,
               "origin_note": s.origin_note() if s.origin != s.base else "", "wt_root": str(s.wt_root)}
 
     def done(phase: str) -> dict:
-        if waiting and not s.resume and any("기다려요" in w for w in waiting):
-            waiting.append("세션이 새로 시작됐거나 서브에이전트가 보고 없이 끝났으면(알림은 왔는데 보고가 없음, 또는 지시문을 만든 지 "
-                           "오래됐는데 커밋이 없음) `--resume`을 붙여 다시 돌려요: 앞 세션이 띄운 것을 모두 멈춘 것으로 보고 다시 띄울 "
-                           "할 일을 내요. 아직 돌고 있는 서브에이전트가 있으면 붙이지 않아요(둘이 같은 worktree를 고침)")
-        if s.resume and any(a.kind == "relaunch" and a.commands != ["git merge --abort"] for a in actions):
-            waiting.append("다시 띄운 뒤에는 --resume 없이 돌려요(붙이면 방금 띄운 서브에이전트를 또 띄워요)")
-        if s.hold:
+        if s.hold:  # 미룬 할 일에는 아래 --resume 안내를 붙이지 않는다
             for a in [a for a in actions if a.kind in HELD]:
                 actions.remove(a)
                 waiting.append(f"멈춤(--hold) 중이라 미뤘어요: [{a.kind}] {', '.join(a.tickets)}. 사람이 답한 뒤 --hold 없이 다시 돌려요")
+        if waiting.agents and not s.resume:  # 띄운 서브에이전트를 기다릴 때만
+            waiting.append("세션이 새로 시작됐거나 서브에이전트가 보고 없이 끝났으면(알림은 왔는데 보고가 없음, 또는 지시문을 만든 지 "
+                           "오래됐는데 커밋이 없음) `--resume`을 붙여 다시 돌려요: 앞 세션이 띄운 것을 모두 멈춘 것으로 보고 다시 띄울 "
+                           "할 일을 내요. 아직 돌고 있는 서브에이전트가 있으면 붙이지 않아요(둘이 같은 worktree를 고침)")
+        if s.resume and any(a.kind in LAUNCH and a.commands != ["git merge --abort"] for a in actions):
+            waiting.append("다시 띄운 뒤에는 --resume 없이 돌려요(붙이면 방금 띄운 서브에이전트를 또 띄워요)")
         return {**result, "phase": phase, "actions": [asdict(a) for a in actions], "waiting": waiting, "human": human}
 
     # 1. 바꾸고 커밋하지 않은 Status 줄
@@ -427,7 +441,8 @@ def plan(s: State) -> dict:
                 "merger가 합치다 멈췄어요(MERGE_HEAD 있음). 합치던 것만 취소하고(`git merge --abort`: 합치기 전 상태로, 작업 트리의 "
                 "다른 수정은 남음) --resume으로 next.py를 다시 돌리면 merger를 다시 띄울 할 일이 나와요", ["git merge --abort"], []))
             return done("busy")
-        waiting.append("merger가 합치는 중(MERGE_HEAD 있음): merger 보고를 기다려요. merger가 끝났는데 남아 있으면 사람이 봐요")
+        waiting.agent("merger가 합치는 중(MERGE_HEAD 있음): merger 보고를 기다려요. merger가 보고하고 끝났는데 남아 있으면 사람이 봐요"
+                       "(보고 없이 끝났으면 아래 --resume 안내대로)")
         return done("busy")
 
     front = T.frontier(s.tickets)
@@ -478,13 +493,13 @@ def plan(s: State) -> dict:
         elif s.resume:
             actions.append(s.relaunch_implementer(t))  # 체크 표시 전에 멈춘 implementer(커밋이 있든 없든)
         elif s.ahead(branch):
-            waiting.append(f"{t.id}: implementer가 구현 중이에요(체크 표시 커밋 전). 보고를 기다려요. 보고가 '통과'인데 "
+            waiting.agent(f"{t.id}: implementer가 구현 중이에요(체크 표시 커밋 전). 보고를 기다려요. 보고가 '통과'인데 "
                            f"체크 표시가 없으면(증명한 기준 0개) `--done {t.id}`를 붙여 다시 돌려요")
         else:
-            waiting.append(f"{t.id}: implementer 진행 중(worktree 있음, 브랜치 {branch}에 아직 커밋 없음). 보고를 기다려요. "
+            waiting.agent(f"{t.id}: implementer 진행 중(worktree 있음, 브랜치 {branch}에 아직 커밋 없음). 보고를 기다려요. "
                            f"이 세션에서 띄운 기록이 없을 때만 {q(s.wt_root / f'{s.name}-{t.id}.implementer.md')}로 띄워요")
     for tid, missing in front["waiting"].items():
-        waiting.append(f"{tid}: 먼저 합쳐질 티켓을 기다려요({', '.join(missing)})")
+        waiting.append(f"{tid}: 막는 티켓({', '.join(missing)})이 합쳐지면 시작해요")
 
     if cleanup:
         actions.append(Action("cleanup", "끝난(또는 BLOCKED) 티켓의 worktree를 정리해요(브랜치는 남겨요). 추적 안 되는 파일 때문에 "
@@ -546,9 +561,9 @@ def plan(s: State) -> dict:
             if s.resume:
                 actions.append(s.relaunch_implementer(t, failed[-1]))
             else:
-                waiting.append(f"{t.id}: implementer가 검수 실패 항목을 고치는 중이에요(새 커밋 전). 보고를 기다려요")
+                waiting.agent(f"{t.id}: implementer가 검수 실패 항목을 고치는 중이에요(새 커밋 전). 보고를 기다려요")
         elif state is None and not s.resume and s.newer_than_tip(brief, branch) and brief.stat().st_size > 0:
-            waiting.append(s.verifier_waiting(t, verdict))
+            waiting.agent(s.verifier_waiting(t, verdict))
         else:
             why = (f"{t.id}: 판정 파일 {q(verdict)}의 줄 모양·항목 글이 티켓과 다르거나 봉인이 맞지 않아요(검수자가 형식을 어겼거나, "
                    "이 커밋에 대해 띄운 검수자가 쓴 판정이 아님: 누가 썼는지 보고에 적어요). 고친 시도로 세지 "
@@ -562,7 +577,7 @@ def plan(s: State) -> dict:
     launched = [t for t in to_merge if s.launched(s.wt_root / f"{s.name}-{t.id}.merger.md", f"ticket/{s.name}-{t.id}")]
     if launched:
         t = launched[0]
-        waiting.append(f"{t.id}: merger를 띄웠어요(지시문 {q(s.wt_root / f'{s.name}-{t.id}.merger.md')} 있음). 보고를 기다려요. "
+        waiting.agent(f"{t.id}: merger를 띄웠어요(지시문 {q(s.wt_root / f'{s.name}-{t.id}.merger.md')} 있음). 보고를 기다려요. "
                        "merger가 BLOCKED로 끝났으면(합친 커밋 없음) 그 기록을 티켓 끝 `## BLOCKED` 절로 붙여요")
         waiting += [f"{o.id}: 끝났어요. 앞 merger가 끝난 뒤 합쳐요" for o in to_merge if o is not t]
     elif to_merge:
@@ -586,7 +601,7 @@ def plan(s: State) -> dict:
                 [s.tickets_cmd("set-status", t.id, "blocked")], [t.id]))
         else:
             actions += acts
-            waiting += wait
+            waiting.agent(*wait)
     if to_merge and not launched and not (broken or acts or wait):
         actions.append(Action(
             "merge",
@@ -681,14 +696,14 @@ def plan(s: State) -> dict:
         human += [f"{t.id}: 리뷰 수정 뒤 다시 검수했더니 {MAX_REWORK}번 고쳐도 실패했어요(판정 파일 {q(s.recheck(t))}). "
                   "리뷰 수정을 합치지 않고 사람이 봐요" for t in broken]
         actions += acts
-        waiting += wait
+        waiting.agent(*wait)
         brief = s.wt_root / f"{s.name}-fix-{rnd}.fixer.md"
         fixer = (f"{s.tool('prompt.py')} fixer {q(s.rel)} --tickets {','.join(merged)} --base {s.base} --branch {s.branch} "
                  f"--review {q(report)}{s.verdicts_opt('--wt-root')}")
         new = [r for r in rework if r[1] is not None]
         busy = acts or wait or any(r[1] is None for r in rework)  # 다른 검수가 돌거나 fixer가 이미 고치는 중: 한 worktree에 하나씩
         if new and not broken and busy:
-            waiting.append(f"다시 검수에 실패한 {', '.join(t.id for t, _, _ in new)}은 지금 도는 검수·고치기가 끝난 뒤 fixer에게 돌려요")
+            waiting.append(f"다시 검수에 실패한 {', '.join(t.id for t, _, _ in new)}은 지금 도는 검수·고치기를 기다려요. 끝나면 fixer에게 돌려요")
         elif new and not broken:
             actions.append(Action(
                 "rework",
@@ -708,12 +723,12 @@ def plan(s: State) -> dict:
                     f"지시문을 만들어 새 fixer에게 worktree 폴더와 지시문 {q(brief)}만 주고 '읽고 그대로 따르라'고 해요",
                     [fixer + files + f" --resume > {q(brief)}"], merged))
             else:
-                waiting.append(f"fixer가 다시 검수 실패 항목을 고치는 중이에요({', '.join(t.id for t, _, _ in rework)}, 새 커밋 전). "
+                waiting.agent(f"fixer가 다시 검수 실패 항목을 고치는 중이에요({', '.join(t.id for t, _, _ in rework)}, 새 커밋 전). "
                                "보고를 기다려요. fixer가 커밋 없이 끝났으면(고칠 수 없다고 봄) 그 보고를 사람에게 넘겨요")
         if broken or acts or wait or rework:  # human에는 앞 단계의 BLOCKED 줄이 있을 수 있다: 그것만으로 멈추지 않는다
             return done("review")
     if s.ahead(review) and s.launched(s.wt_root / f"{s.name}-fix-{rnd}.merger.md", review):
-        waiting.append(f"리뷰 수정 merger를 띄웠어요(지시문 {q(s.wt_root / f'{s.name}-fix-{rnd}.merger.md')} 있음). 보고를 "
+        waiting.agent(f"리뷰 수정 merger를 띄웠어요(지시문 {q(s.wt_root / f'{s.name}-fix-{rnd}.merger.md')} 있음). 보고를 "
                        "기다려요. merger가 BLOCKED로 끝났으면(합친 커밋 없음) 사람에게 보고해요")
         return done("review")
     if s.ahead(review):
@@ -744,7 +759,7 @@ def plan(s: State) -> dict:
             [f"{s.tool('prompt.py')} fixer {q(s.rel)} --tickets {','.join(merged)} --base {s.base} --branch {s.branch} "
              f"--review {q(report)} --resume{s.verdicts_opt('--wt-root')} > {q(brief)}"], merged))
         return done("review")
-    waiting.append(f"fixer 진행 중(브랜치 {review}에 아직 커밋 없음). 보고를 기다려요. 고친 것 없이 끝났으면 닫기: "
+    waiting.agent(f"fixer 진행 중(브랜치 {review}에 아직 커밋 없음). 보고를 기다려요. 고친 것 없이 끝났으면 닫기: "
                    + " ; ".join(close))
     human += steps  # 닫기 전에 사람이 할 일: 리뷰 수정과 함께 해 둘 수 있다
     return done("review")

@@ -41,7 +41,7 @@ class Tickets(unittest.TestCase):
 
     def run_tool(self, *args: str, folder: Path | None = None):
         return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(folder or self.feature), *args],
-                              capture_output=True, text=True, encoding="utf-8")
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8")  # 사람 콘솔에서 돌려도 입력을 기다리지 않게
 
     def json_of(self, *args: str):
         run = self.run_tool(*args, "--json")
@@ -68,6 +68,11 @@ class Tickets(unittest.TestCase):
         piped = self.run_tool("human-done", "01", "1", "--evidence", "체결 123")  # 입력 없는 곳(서브에이전트)에서는 거부
         self.assertNotEqual(piped.returncode, 0)
         self.assertNotIn("사람이 한 일", path.read_text(encoding="utf-8"))
+        nul = subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(self.feature), "human-done", "01", "1",
+                              "--evidence", "x"], stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8")
+        self.assertNotEqual(nul.returncode, 0)  # Windows는 NUL도 isatty가 참: 콘솔인지 따로 보고 거부(오류 화면 아님)
+        self.assertIn("터미널에서 직접", nul.stderr)
+        self.assertNotIn("Traceback", nul.stderr)
         run = self.run_tool("human-done", "01", "1", "--evidence", "체결 123", "--from-chat", "주문 넣었어")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         text = path.read_text(encoding="utf-8")

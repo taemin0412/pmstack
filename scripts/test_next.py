@@ -94,6 +94,7 @@ class Next(unittest.TestCase):
         self.assertIn("set-status 01 claimed", "\n".join(data["actions"][0]["commands"]))
         self.assertIn('gate.py" ".scratch/feat" --red --tickets 01', data["actions"][0]["commands"][0])  # claim 전에 빨간 확인
         self.assertTrue(any("02" in w for w in data["waiting"]))
+        self.assertFalse(any("--resume" in w for w in data["waiting"]))  # 띄운 서브에이전트가 없으면 이어받기 안내도 없음
 
     def test_parallel_frontier_with_shared_file(self):
         self.write("02", ticket("02", "ready-for-agent"))
@@ -176,6 +177,21 @@ class Next(unittest.TestCase):
         _, data = self.next()
         self.assertEqual(self.kinds(data), [])
         self.assertTrue(any("01" in w and "merger" in w for w in data["waiting"]))
+        self.assertTrue(any("--resume" in w for w in data["waiting"]))  # 띄운 서브에이전트를 기다리면 이어받기 안내
+
+    def test_resume_hint_follows_agent_marks_not_wording(self):
+        sys.path.insert(0, str(TOOL.parent))
+        import next as N
+        w = N.Waits()
+        w.append("02: 막는 티켓(01)을 기다려요")  # 글자에 "기다려요"가 있어도 표시가 없으면 서브에이전트 기다림이 아님
+        self.assertFalse(w.agents)
+        w.agent()
+        self.assertFalse(w.agents)
+        w.agent("01: merger 보고를 받으면 합쳐요")  # 글자와 상관없이 표시로 정함
+        self.assertTrue(w.agents)
+        w += ["03: 끝났어요"]
+        self.assertIsInstance(w, N.Waits)
+        self.assertTrue(w.agents)
 
     # 끊긴 실행 이어받기(--resume)
     def test_resume_relaunches_stopped_implementer(self):
@@ -196,6 +212,7 @@ class Next(unittest.TestCase):
         (self.wt / "feat-01.merger.md").write_text("지시문", encoding="utf-8")
         _, data = self.next("--resume")
         self.assertEqual(self.kinds(data), ["merge"])  # 띄운 기록을 멈춘 것으로 보고 다시 만듦
+        self.assertTrue(any("--resume 없이" in w for w in data["waiting"]))  # 다시 띄운 뒤 또 --resume이면 merger가 둘
         self.git("merge", "--no-commit", "--no-ff", "ticket/feat-01")
         _, data = self.next("--resume")
         self.assertEqual(self.kinds(data), ["relaunch"])
@@ -208,6 +225,7 @@ class Next(unittest.TestCase):
         _, data = self.next("--resume", "--hold")
         self.assertEqual(self.kinds(data), [])
         self.assertTrue(any("[relaunch]" in w for w in data["waiting"]))
+        self.assertFalse(any("--resume 없이" in w for w in data["waiting"]))  # 미룬 할 일에는 다시 띄운 뒤 안내가 없음
 
     def test_branch_adding_human_record_is_not_merged(self):
         self.write("01", ticket("01", "claimed", extra="\n```human\n실제 주문 => 체결 번호\n```"))

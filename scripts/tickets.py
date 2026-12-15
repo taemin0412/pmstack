@@ -33,6 +33,7 @@
 import argparse
 import datetime
 import json
+import os
 import posixpath
 import re
 import subprocess
@@ -253,11 +254,16 @@ def human_done(tickets: list[Ticket], ticket_id: str, n: int, evidence: str, fro
             raise SystemExit("--from-chat에는 사용자가 채팅에 쓴 말을 그대로 적어요")
         who = f"채팅으로 확인: \"{' '.join(from_chat.split())}\""
     else:
-        if not sys.stdin.isatty():
-            raise SystemExit("사람이 터미널에서 직접 돌려요(입력을 받을 수 없는 곳에서는 기록하지 않아요). 서브에이전트는 이 명령을 "
-                             "돌리지 않아요. Git Bash(mintty)에서 막히면 PowerShell에서 돌리거나, 채팅으로 Claude에게 했다고 말해요")
+        refuse = ("사람이 터미널에서 직접 돌려요(입력을 받을 수 없는 곳에서는 기록하지 않아요). 서브에이전트는 이 명령을 "
+                  "돌리지 않아요. Git Bash(mintty)에서 막히면 PowerShell에서 돌리거나, 채팅으로 Claude에게 했다고 말해요")
+        if not console_input():
+            raise SystemExit(refuse)
         print(f"티켓 {ticket_id}의 사람 단계 {n}: {item.item}\n끝났다고 볼 증거: {item.evidence}\n적을 증거: {evidence}")
-        if input(f"정말 했거나 승인했으면 티켓 번호({ticket_id})를 입력해요: ").strip().lstrip("0") != ticket_id.lstrip("0"):
+        try:
+            answer = input(f"정말 했거나 승인했으면 티켓 번호({ticket_id})를 입력해요: ")
+        except EOFError:
+            raise SystemExit("\n입력이 없어 기록하지 않았어요") from None
+        if answer.strip().lstrip("0") != ticket_id.lstrip("0"):
             raise SystemExit("번호가 달라 기록하지 않았어요")
         who = "터미널에서 확인"
     path = Path(target.path)
@@ -268,6 +274,25 @@ def human_done(tickets: list[Ticket], ticket_id: str, n: int, evidence: str, fro
     text = raw.rstrip("\r\n") + nl + (nl + HUMAN_SECTION + nl + nl if not Doc(raw).outside(HUMAN_HEADING) else "") + line + nl
     path.write_bytes(text.encode("utf-8"))
     return f"{ticket_id}: 사람 단계 {n} 기록함. 이 티켓 파일만 커밋해요"
+
+
+def console_input() -> bool:
+    """표준 입력이 사람이 치는 터미널인가. Windows는 NUL 장치(`< /dev/null`)도 isatty가 참이라 콘솔인지 따로 본다."""
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    try:
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    except OSError:
+        return False
+    get_mode = ctypes.WinDLL("kernel32").GetConsoleMode
+    get_mode.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    get_mode.restype = wintypes.BOOL
+    return bool(get_mode(handle, ctypes.byref(wintypes.DWORD())))
 
 
 def issues_dir(folder: Path) -> Path:
