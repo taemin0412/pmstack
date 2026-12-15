@@ -54,8 +54,8 @@ class Prompt(unittest.TestCase):
         self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", message)
         return self.git("rev-parse", "--short", "HEAD")
 
-    def prompt(self, *args: str):
-        return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), *args], capture_output=True, text=True,
+    def prompt(self, *args: str, cwd: Path | None = None):
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), *args], cwd=cwd, capture_output=True, text=True,
                               encoding="utf-8")
 
     def implementer(self, num: str = "01", *more: str):
@@ -306,6 +306,15 @@ class Prompt(unittest.TestCase):
         self.write("03-c.md", text)
         self.base = self.commit("03")
 
+    def test_implementer_human_step_is_not_blocked(self):
+        self.write("01-a.md", ticket("01", "claimed", ["python check_case.py examples/a.expected.txt --a => 0, OK"],
+                                     extra="\n\n```human\n실제 계좌로 1주 주문 => 체결 번호\n```\n"))
+        self.base = self.commit("사람 단계")
+        run = self.implementer()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("실제 계좌로 1주 주문", run.stdout)
+        self.assertIn("BLOCKED로 보고하지 않는다", run.stdout)  # done-gate의 '되돌릴 수 없는 일이면 BLOCKED'와 부딪히지 않게
+
     def test_implementer_of_review_only_ticket(self):
         self.review_ticket()
         run = self.implementer("03")
@@ -337,6 +346,10 @@ class Prompt(unittest.TestCase):
                                 "--source", "ticket/feat-03", "--worktree", str(wt))
         self.assertEqual(no_review.returncode, 2)
         self.assertIn("review 항목이 없어요", no_review.stderr)
+        inside = self.prompt("verifier", str(self.feature), "03", "--base", self.base, "--branch", "spec/feat",
+                             "--source", "ticket/feat-03", "--worktree", str(wt), "--out", str(out), cwd=wt)
+        self.assertEqual(inside.returncode, 2)  # worktree(implementer 자리)에서는 검수 비밀값을 내주지 않는다
+        self.assertIn("worktree", inside.stderr)
         self.git("worktree", "remove", str(wt))
 
     def test_verifier_refuses_worktree_not_at_source(self):

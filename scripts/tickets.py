@@ -229,6 +229,13 @@ def parse_humans_done(doc: "Doc", humans: list[Review]) -> dict[int, str]:
     return done
 
 
+def linked_worktree(where: Path) -> bool:
+    """where가 git의 추가 worktree(서브에이전트 작업 폴더) 안인지: 그 안이면 git-dir과 git-common-dir이 다르다."""
+    dirs = subprocess.run(["git", "-C", str(where), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+                          capture_output=True, text=True)
+    return dirs.returncode == 0 and len(set(dirs.stdout.split())) == 2
+
+
 def human_done(tickets: list[Ticket], ticket_id: str, n: int, evidence: str, from_chat: str | None) -> str:
     """사람 단계를 티켓 끝에 기록한다. 사람만: 터미널에서 티켓 번호를 다시 입력받거나, 사용자의 채팅 말을 그대로 옮겨 적는다."""
     target = next((t for t in tickets if t.id == ticket_id), None)
@@ -237,10 +244,7 @@ def human_done(tickets: list[Ticket], ticket_id: str, n: int, evidence: str, fro
     if target.status not in SATISFIED:
         raise SystemExit(f"티켓 {ticket_id}은 아직 합쳐지지 않았어요(상태 {target.status}). 사람 단계는 검수·관문을 거친 코드가 "
                          "통합 브랜치에 합쳐진 뒤에 해요")
-    issues = Path(target.path).parent
-    dirs = subprocess.run(["git", "-C", str(issues), "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
-                          capture_output=True, text=True)
-    if dirs.returncode == 0 and len(set(dirs.stdout.split())) == 2:
+    if linked_worktree(Path(target.path).parent) or linked_worktree(Path.cwd()):  # 티켓 경로도, 돌리는 자리도
         raise SystemExit("worktree(서브에이전트 작업 폴더)에서는 기록하지 않아요. 통합 브랜치 폴더에서 돌려요")
     if not target.humans or not 1 <= n <= len(target.humans):
         raise SystemExit(f"티켓 {ticket_id}에 사람 단계 {n}번이 없어요(```human 블록)")

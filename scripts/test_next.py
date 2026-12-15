@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -645,21 +646,23 @@ class Next(unittest.TestCase):
         cmd = data["actions"][0]["commands"][-1]
         self.assertIn("verifier", cmd)
         self.assertIn("--source ticket/feat-02", cmd)
-        self.assertIn("feat-01.verdict.next.tsv", cmd)
-        self.assertIn("feat-01.verifier.next.md", cmd)  # 처음 검수 지시문과 따로(시각이 섞이면 띄운 적 없는데 기다림)
+        self.assertIn("feat-01.verdict.next.02.tsv", cmd)
+        self.assertIn("feat-01.verifier.next.02.md", cmd)  # 처음 검수 지시문과 따로(시각이 섞이면 띄운 적 없는데 기다림)
         (self.wt / "feat-01.verifier.md").write_text("옛 지시문", encoding="utf-8")  # 02 끝보다 새것이어도
         _, data = self.next()
         self.assertEqual(self.kinds(data), ["verify"])
         tip = self.git("rev-parse", "--short", "ticket/feat-02")
-        self.verdict("실패", commit=tip, name="feat-01.verdict.next.tsv")
+        self.verdict("실패", commit=tip, name="feat-01.verdict.next.02.tsv")
         _, data = self.next()
         self.assertEqual(self.kinds(data), ["block"])  # 02가 01의 검수 항목을 깸: 02를 합치지 않음
         self.assertEqual(data["actions"][0]["tickets"], ["02"])
-        self.verdict("통과", commit=tip, name="feat-01.verdict.next.tsv")
+        self.verdict("통과", commit=tip, name="feat-01.verdict.next.02.tsv")
         _, data = self.next()
         self.assertEqual(self.kinds(data), ["merge"])
-        self.assertTrue(data["actions"][0]["commands"][1].startswith("mv "))  # 새 판정을 원래 자리로 옮긴 뒤 merger
-        self.assertIn("feat-01.verdict.tsv", data["actions"][0]["commands"][1])
+        cmds = data["actions"][0]["commands"]
+        old, prev, new = (self.wt / f"feat-01.{n}" for n in ("verdict.tsv", "verdict.prev.tsv", "verdict.next.02.tsv"))
+        self.assertEqual(cmds[1:5], [f'mv "{old}" "{prev}"', f'mv "{old}.seal" "{prev}.seal"',  # 원래 판정은 백업
+                                     f'mv "{new}" "{old}"', f'mv "{new}.seal" "{old}.seal"'])  # 새 판정을 원래 자리로 옮긴 뒤 merger
 
     def test_resume_relaunches_verifier_and_rework(self):
         self.review_claimed()
@@ -688,10 +691,11 @@ class Next(unittest.TestCase):
         self.git("worktree", "remove", "--force", str(wt))
         _, data = self.next()
         self.assertEqual(self.kinds(data), ["restart"])
-        moves = [c for c in data["actions"][0]["commands"] if c.startswith("mv ")]
-        self.assertEqual(len(moves), 2)  # 판정과 봉인
+        cmds = data["actions"][0]["commands"]
+        moves = [c for c in cmds if c.startswith("mv ")]
+        self.assertEqual(len(moves), 1)  # 새 브랜치의 시도 횟수와 섞이지 않게
         self.assertIn("feat-01-old-", moves[0])
-        self.assertIn(".seal", moves[1])  # 새 브랜치의 시도 횟수와 섞이지 않게
+        self.assertIn(f'rm -f "{self.wt / "feat-01.verdict-1.tsv.seal"}"', cmds)  # 보관한 판정의 봉인은 지움
 
     def test_verdict_without_seal_is_verified_again(self):
         self.review_claimed()
@@ -701,15 +705,19 @@ class Next(unittest.TestCase):
         self.assertEqual(self.kinds(data), ["verify"])
         self.assertTrue(any(".bad.tsv" in c for c in data["actions"][0]["commands"]))
 
-    def test_rework_moves_seal_with_verdict(self):
+    def test_rework_archives_verdict_and_drops_seal(self):
         self.review_claimed()
         self.implement("01")
         self.verdict("실패")
         _, data = self.next()
         self.assertEqual(self.kinds(data), ["rework"])
-        moves = [c for c in data["actions"][0]["commands"] if c.startswith("mv ")]
-        self.assertEqual(len(moves), 2)  # 봉인을 남기면 다시 하는 implementer가 옛 비밀값으로 판정을 쓸 틈이 생긴다
-        self.assertIn(".seal", moves[1])
+        cmds = data["actions"][0]["commands"]
+        self.assertEqual([c for c in cmds if c.startswith("mv ")],
+                         [f'mv "{self.wt / "feat-01.verdict.tsv"}" "{self.wt / "feat-01.verdict-1.tsv"}"'])
+        # 봉인을 남기면(옮겨도) 보관한 판정을 제자리로 되돌려 실패를 통과로 고쳐 쓸 틈이 생긴다
+        self.assertIn(f'rm -f "{self.wt / "feat-01.verdict.tsv.seal"}"', cmds)
+        self.apply(cmds[:2])
+        self.assertEqual(sorted(p.name for p in self.wt.glob("feat-01.verdict*")), ["feat-01.verdict-1.tsv"])
 
     def test_malformed_verdict_is_verified_again_not_rework(self):
         self.review_claimed()
@@ -830,7 +838,7 @@ class Next(unittest.TestCase):
         self.assertEqual(self.kinds(data), ["verify"])  # 01(검수 티켓)의 pnl.py를 고침
         self.assertIn("--source review/feat-fix-01-02", data["actions"][0]["commands"][-1])
         tip = self.git("rev-parse", "--short", "review/feat-fix-01-02")
-        self.verdict("통과", commit=tip, name="feat-01.verdict.next.tsv")
+        self.verdict("통과", commit=tip, name="feat-01.verdict.next.fix-01-02.tsv")
         _, data = self.next()
         self.assertEqual(self.kinds(data), ["merge-review"])
         self.assertTrue(data["actions"][0]["commands"][1].startswith("mv "))
@@ -857,10 +865,11 @@ class Next(unittest.TestCase):
             tip = self.git("rev-parse", "--short", "review/feat-fix-01-02")
             _, data = self.next()
             self.assertEqual(self.kinds(data), ["verify"], data)
-            bad = self.verdict("실패", commit=tip, name="feat-01.verdict.next.tsv")
+            self.verdict("실패", commit=tip, name="feat-01.verdict.next.fix-01-02.tsv")
             _, data = self.next()
             if attempt == 3:  # 두 번 고쳐도 실패: 사람이 봄
                 self.assertEqual(self.kinds(data), [])
+                self.assertEqual(data["phase"], "human")
                 self.assertTrue(any("리뷰 수정 뒤 다시 검수" in h for h in data["human"]))
                 break
             self.assertEqual(self.kinds(data), ["rework"])
@@ -868,8 +877,8 @@ class Next(unittest.TestCase):
             dst = self.wt / f"feat-01.verdict.fix-01-02-{attempt}.tsv"
             self.assertIn(f"--rework \"{dst}\"", cmds[-1])
             self.assertIn('prompt.py" fixer', cmds[-1])
-            bad.rename(dst)
-            bad.with_name(bad.name + ".seal").rename(dst.with_name(dst.name + ".seal"))
+            self.apply(cmds)
+            self.assertFalse(dst.with_name(dst.name + ".seal").exists())  # 보관한 판정에는 봉인이 없다
             _, data = self.next()
             self.assertTrue(any("고치는 중" in w for w in data["waiting"]), data)
             _, data = self.next("--resume")
@@ -884,6 +893,262 @@ class Next(unittest.TestCase):
         _, data = self.next("--hold")
         self.assertEqual(self.kinds(data), [])
         self.assertTrue(any("[rework]" in w for w in data["waiting"]))
+
+    def test_hold_defers_verify(self):
+        self.review_claimed()
+        self.implement("01")
+        _, data = self.next("--hold")
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("[verify]" in w for w in data["waiting"]))
+
+    # 다시 검수가 합친 결과를 덮는지
+    def apply(self, commands: list[str]) -> None:
+        """next.py 명령 중 판정 파일 옮기기(mv)·지우기(rm -f)를 부모처럼 실행한다."""
+        for c in commands:
+            if m := re.fullmatch(r'mv "(.+?)" "(.+?)"', c):
+                os.replace(m.group(1), m.group(2))
+            elif m := re.fullmatch(r'rm -f "(.+?)"', c):
+                Path(m.group(1)).unlink(missing_ok=True)
+            elif m := re.fullmatch(r'touch "(.+?)"', c):
+                Path(m.group(1)).touch()
+
+    def gate(self, ids: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL.parent / "gate.py"), str(self.feature), "--tickets", ids,
+                               "--base", self.base, "--verdicts", str(self.wt), "--no-human"],
+                              capture_output=True, text=True, encoding="utf-8", cwd=self.repo)
+
+    def two_after_reviewed(self) -> None:
+        """01(검수 티켓)을 합친 뒤, 01의 pnl.py에서 서로 다른 줄을 고친 02·03이 함께 끝난 상태."""
+        self.write("03", ticket("03", "ready-for-agent", blocked="01"))
+        (self.repo / "pnl.py").write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
+        self.commit("03 추가")
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과")
+        self.merge("ticket/feat-01")
+        self.write("01", ticket("01", "merged", extra=self.REVIEW))
+        self.commit("01 merged")
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-01"))
+        (self.repo / "pnl.py").write_text("a\nb\nc\nd\ne\n", encoding="utf-8")
+        self.commit("01 위에 줄 여러 개")
+        self.write("02", ticket("02", "claimed", blocked="01"))
+        self.write("03", ticket("03", "claimed", blocked="01"))
+        self.commit("02 03 claimed")
+        for num, new in (("02", "A\nb\nc\nd\ne\n"), ("03", "a\nb\nc\nd\nE\n")):
+            wt = self.wt / f"feat-{num}"
+            self.git("worktree", "add", "-q", "-b", f"ticket/feat-{num}", str(wt), "HEAD")
+            (wt / "pnl.py").write_text(new, encoding="utf-8")
+            self.commit(f"{num} 구현", cwd=wt)
+            p = wt / ".scratch" / "feat" / "issues" / f"{num}-t.md"
+            p.write_text(p.read_text(encoding="utf-8").replace("- [ ] 기준", "- [x] 기준"), encoding="utf-8")
+            self.commit(f"{num} 체크", cwd=wt)
+
+    def recheck_and_merge(self, num: str) -> None:
+        """다시 검수 통과 → merge 할 일의 옮기기 → merger가 합침 → merged."""
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"], data)
+        cmd = data["actions"][0]["commands"][-1]
+        self.assertIn(f"--source ticket/feat-{num}", cmd)
+        self.assertIn(f"feat-01.verdict.next.{num}.tsv", cmd)  # source마다 따로
+        self.assertIn(f"feat-01.verifier.next.{num}.md", cmd)
+        (self.wt / f"feat-01.verifier.next.{num}.md").write_text("지시문", encoding="utf-8")  # 부모가 검수자를 띄움
+        self.verdict("통과", commit=self.git("rev-parse", "--short", f"ticket/feat-{num}"), name=f"feat-01.verdict.next.{num}.tsv")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["merge"], data)
+        self.apply(data["actions"][0]["commands"])
+        self.git("merge", "-q", "--no-ff", "--no-edit", f"ticket/feat-{num}")
+        self.status(num, "merged", blocked="01")
+        self.git("worktree", "remove", "--force", str(self.wt / f"feat-{num}"))
+
+    def test_parallel_recheck_catches_up_before_verify(self):
+        self.two_after_reviewed()
+        self.recheck_and_merge("02")
+        _, data = self.next()  # 03은 02를 합친 통합 브랜치 끝을 모른다: 그 끝에서 검수해도 합친 결과를 덮지 못함
+        self.assertEqual(self.kinds(data), ["catch-up"], data)
+        self.assertFalse(any("검수자를 띄웠어요" in w for w in data["waiting"]))  # 02의 지시문을 03의 것으로 보지 않음
+        act = data["actions"][0]
+        self.assertEqual(act["tickets"], ["03"])
+        self.assertEqual(act["commands"], [f'touch "{self.wt / "feat-03.catch-up"}"',
+                                           f'git -C "{self.wt / "feat-03"}" merge --no-ff --no-edit spec/feat'])
+        self.assertIn("merge --abort", act["say"])
+        self.git("merge", "-q", "--no-ff", "--no-edit", "spec/feat", cwd=self.wt / "feat-03")
+        self.recheck_and_merge("03")
+        self.assertEqual((self.repo / "pnl.py").read_text(encoding="utf-8").split(), ["A", "b", "c", "d", "E"])
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["review"])
+        g = self.gate("01,02,03")
+        self.assertEqual(g.returncode, 0, g.stdout)  # 두 고침을 합친 결과를 검수했다
+
+    def test_catch_up_conflict_waits_for_relaunched_implementer(self):
+        self.two_after_reviewed()
+        self.recheck_and_merge("02")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["catch-up"])
+        self.apply(data["actions"][0]["commands"][:1])  # 표시를 남기고 합치다 충돌 → merge --abort
+        (self.wt / "feat-03.implementer.md").write_text("합치라는 지시문", encoding="utf-8")  # 충돌해 implementer를 다시 띄움
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("합치는 중" in w for w in data["waiting"]), data["waiting"])
+        self.assertEqual(self.kinds(self.next("--resume")[1]), ["catch-up"])
+
+    def test_relaunched_implementer_without_catch_up_is_not_merging(self):
+        self.two_after_reviewed()
+        self.recheck_and_merge("02")
+        (self.wt / "feat-03.implementer.md").write_text("이어 하라는 지시문", encoding="utf-8")  # --resume으로 다시 띄움(합치기 시도 전)
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["catch-up"], data["waiting"])  # 충돌한 적이 없으니 '합치는 중'으로 기다리지 않음
+
+    def test_done_flag_is_remembered_when_catch_up_comes_first(self):
+        self.two_after_reviewed()
+        self.recheck_and_merge("02")
+        wt = self.wt / "feat-03"
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=wt)  # 03은 체크 표시 없이 끝남(보고는 통과)
+        _, data = self.next("--done", "03")
+        self.assertEqual(self.kinds(data), ["catch-up"])
+        self.apply(data["actions"][0]["commands"])
+        self.git("merge", "-q", "--no-ff", "--no-edit", "spec/feat", cwd=wt)
+        self.assertEqual(self.kinds(self.next()[1]), ["verify"])  # --done 없이도 끝난 것으로 봄(지시문 없이 catch-up만 했어도)
+
+    def test_done_flag_is_remembered_through_recheck_and_catch_up(self):
+        self.two_after_reviewed()
+        wt = self.wt / "feat-02"
+        self.git("reset", "-q", "--hard", "HEAD~1", cwd=wt)  # 02는 체크 표시 없이 끝남(보고는 통과)
+        self.assertEqual(self.kinds(self.next("--done", "02")[1]), ["verify"])
+        (self.wt / "feat-01.verifier.next.02.md").write_text("지시문", encoding="utf-8")
+        _, data = self.next()  # --done 없이: 01을 다시 검수하는 검수자를 기다림
+        self.assertTrue(any("검수자를 띄웠어요" in w for w in data["waiting"]), data["waiting"])
+        self.verdict("통과", commit=self.git("rev-parse", "--short", "ticket/feat-02"), name="feat-01.verdict.next.02.tsv")
+        (self.repo / "notes.md").write_text("통합 브랜치가 앞으로 감\n", encoding="utf-8")
+        self.commit("앞으로")
+        self.assertEqual(self.kinds(self.next()[1]), ["catch-up"])
+        self.git("merge", "-q", "--no-ff", "--no-edit", "spec/feat", cwd=wt)
+        self.assertEqual(self.kinds(self.next()[1]), ["verify"])  # 합치기 커밋 뒤에도 끝난 것으로 봄
+
+    def test_exhausted_review_ticket_without_worktree_blocks(self):
+        self.review_claimed()
+        wt = self.implement("01")
+        self.verdict("실패", name="feat-01.verdict-1.tsv")
+        self.verdict("실패", name="feat-01.verdict-2.tsv")
+        self.verdict("실패")
+        self.git("worktree", "remove", "--force", str(wt))
+        self.assertEqual(self.kinds(self.next()[1]), ["block"])  # restart로 시도 횟수를 지우지 않음
+
+    def test_hold_defers_catch_up(self):
+        self.two_after_reviewed()
+        self.recheck_and_merge("02")
+        _, data = self.next("--hold")
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("[catch-up]" in w for w in data["waiting"]))
+
+    def test_review_branch_behind_catches_up(self):
+        self.reviewed_and_fixed("pnl.py")
+        (self.repo / "notes.md").write_text("사람이 더함\n", encoding="utf-8")
+        self.commit("통합 브랜치가 앞으로 감")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["catch-up"], data)
+        self.assertEqual(data["actions"][0]["commands"],
+                         [f'touch "{self.wt / "feat-fix-01-02.catch-up"}"',
+                          f'git -C "{self.wt / "feat-fix-01-02"}" merge --no-ff --no-edit spec/feat'])
+        self.assertIn("fixer", data["actions"][0]["say"])
+        self.git("merge", "-q", "--no-ff", "--no-edit", "spec/feat", cwd=self.wt / "feat-fix-01-02")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["verify"])
+        self.assertIn("feat-01.verdict.next.fix-01-02.tsv", data["actions"][0]["commands"][-1])
+
+    def test_blocked_merger_after_recheck_restores_verdict(self):
+        self.merged_review_then_02()
+        original = (self.wt / "feat-01.verdict.tsv").read_text(encoding="utf-8")
+        tip = self.git("rev-parse", "--short", "ticket/feat-02")
+        self.verdict("통과", commit=tip, name="feat-01.verdict.next.02.tsv")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["merge"])
+        cmds = data["actions"][0]["commands"]
+        backup = self.wt / "feat-01.verdict.prev.tsv"
+        self.assertIn(f'mv "{self.wt / "feat-01.verdict.tsv"}" "{backup}"', cmds)  # 원래 판정을 백업한 뒤 덮음
+        self.apply(cmds)
+        (self.wt / "feat-02.merger.md").write_text("지시문", encoding="utf-8")
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), [])  # merger가 도는 동안은 되돌리지 않음
+        self.write("02", ticket("02", "claimed", blocked="01", extra="\n## BLOCKED\n\n- 충돌\n"))  # merger가 BLOCKED로 끝남
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restore-verdict"], data)
+        self.apply(data["actions"][0]["commands"])
+        self.assertEqual((self.wt / "feat-01.verdict.tsv").read_text(encoding="utf-8"), original)
+        self.assertTrue((self.wt / "feat-01.verdict.tsv.seal").is_file())  # 제자리 옮기기라 봉인도 함께
+        g = self.gate("01")
+        self.assertEqual(g.returncode, 0, g.stdout)
+        _, data = self.next()
+        self.assertNotIn("restore-verdict", self.kinds(data))
+
+    def test_unmerged_verdict_is_not_backed_up(self):
+        self.two_after_reviewed()
+        original = self.verdict("통과", commit=self.git("rev-parse", "--short", "ticket/feat-01"), name="feat-01.verdict.prev.tsv")
+        self.verdict("통과", commit=self.git("rev-parse", "--short", "ticket/feat-03"))  # 03 merge의 옮기기 뒤(03은 아직 안 합침)
+        self.verdict("통과", commit=self.git("rev-parse", "--short", "ticket/feat-02"), name="feat-01.verdict.next.02.tsv")
+        _, data = self.next("--resume")  # merger 기록을 무시해 02가 먼저 합칠 차례
+        self.assertEqual(self.kinds(data), ["merge"])
+        self.assertEqual(data["actions"][0]["tickets"], ["02"])
+        cmds = data["actions"][0]["commands"]
+        self.assertFalse(any("verdict.prev.tsv" in c for c in cmds))  # 아직 못 합친 03의 판정이 진짜 백업을 덮지 않음
+        self.assertIn(f'rm -f "{self.wt / "feat-01.verdict.tsv.seal"}"', cmds)
+        self.assertTrue(original.is_file())
+
+    def test_restart_after_recheck_move_restores_verdict(self):
+        self.merged_review_then_02()
+        self.verdict("통과", commit=self.git("rev-parse", "--short", "ticket/feat-02"), name="feat-01.verdict.next.02.tsv")
+        self.apply(self.next()[1]["actions"][0]["commands"])
+        self.git("worktree", "remove", "--force", str(self.wt / "feat-02"))
+        self.git("branch", "-m", "ticket/feat-02", "ticket/feat-02-old-x")  # restart
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restore-verdict"])
+
+    # --done은 한 번만
+    def test_done_flag_is_remembered_by_merger_brief(self):
+        self.status("01", "claimed")
+        self.implement("01", finish=False)
+        self.assertEqual(self.kinds(self.next("--done", "01")[1]), ["merge"])
+        (self.wt / "feat-01.merger.md").write_text("지시문", encoding="utf-8")
+        _, data = self.next()  # --done 없이
+        self.assertEqual(self.kinds(data), [])
+        self.assertTrue(any("merger를 띄웠어요" in w for w in data["waiting"]), data["waiting"])
+        self.assertEqual(self.kinds(self.next("--resume")[1]), ["merge"])
+
+    def test_done_flag_is_remembered_by_verifier_brief(self):
+        self.review_claimed()
+        self.implement("01", finish=False)
+        self.assertEqual(self.kinds(self.next("--done", "01")[1]), ["verify"])
+        (self.wt / "feat-01.verifier.md").write_text("지시문", encoding="utf-8")
+        _, data = self.next()
+        self.assertTrue(any("검수자를 띄웠어요" in w for w in data["waiting"]), data["waiting"])
+        self.assertEqual(self.kinds(self.next("--resume")[1]), ["verify"])
+
+    # worktree가 없는 끝난 검수 티켓
+    def test_ticked_review_branch_without_worktree_restarts(self):
+        self.review_claimed()
+        wt = self.implement("01")
+        self.git("worktree", "remove", "--force", str(wt))
+        _, data = self.next()
+        self.assertEqual(self.kinds(data), ["restart"])  # 없는 worktree로 검수·rework를 내지 않음
+        self.verdict("실패")
+        self.assertEqual(self.kinds(self.next()[1]), ["restart"])
+        self.assertEqual(self.kinds(self.next("--resume")[1]), ["restart"])
+
+    def test_passed_review_ticket_without_worktree_still_merges(self):
+        self.review_claimed()
+        wt = self.implement("01")
+        self.verdict("통과")
+        self.git("worktree", "remove", "--force", str(wt))
+        self.assertEqual(self.kinds(self.next()[1]), ["merge"])  # merger는 통합 브랜치 폴더에서 합친다
+
+    # 봉인: 보관할 때는 지우고, 제자리로 옮길 때만 함께
+    def test_archived_verdicts_drop_seal(self):
+        self.review_claimed()
+        self.implement("01")
+        self.verdict("통과", item="바꿔 씀")
+        cmds = self.next()[1]["actions"][0]["commands"]
+        self.assertTrue(any(c.startswith("mv ") and ".bad.tsv" in c for c in cmds))
+        self.assertIn(f'rm -f "{self.wt / "feat-01.verdict.tsv.seal"}"', cmds)
+        self.assertFalse(any(c.startswith("mv ") and ".seal" in c for c in cmds))
 
 
 if __name__ == "__main__":

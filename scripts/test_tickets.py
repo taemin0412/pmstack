@@ -39,8 +39,8 @@ class Tickets(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def run_tool(self, *args: str, folder: Path | None = None):
-        return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(folder or self.feature), *args],
+    def run_tool(self, *args: str, folder: Path | None = None, cwd: Path | None = None):
+        return subprocess.run([sys.executable, "-I", "-X", "utf8", str(TOOL), str(folder or self.feature), *args], cwd=cwd,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8")  # 사람 콘솔에서 돌려도 입력을 기다리지 않게
 
     def json_of(self, *args: str):
@@ -101,6 +101,9 @@ class Tickets(unittest.TestCase):
         run = self.run_tool("human-done", "01", "1", "--evidence", "x", "--from-chat", "했어", folder=wt / "feat")
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("worktree", run.stderr)
+        inside = self.run_tool("human-done", "01", "1", "--evidence", "x", "--from-chat", "했어", folder=feature, cwd=wt)
+        self.assertNotEqual(inside.returncode, 0)  # worktree 안에서 통합 브랜치 폴더 경로를 넘겨도 거부
+        self.assertIn("worktree", inside.stderr)
         ok = self.run_tool("human-done", "01", "1", "--evidence", "x", "--from-chat", "했어", folder=feature)
         self.assertEqual(ok.returncode, 0, ok.stderr)
 

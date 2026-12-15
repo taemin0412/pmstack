@@ -180,7 +180,9 @@ def human_section(t: T.Ticket) -> str:
         return ""
     return ("\n\n   이 티켓에는 사람이 할 되돌릴 수 없는 단계(```human: 돈·발행·삭제)가 있다. 너는 그 단계를 하지 않는다: 그 앞까지"
             "(그 단계가 쓸 코드·설정·미리 보기)만 만들고, 단계를 실행하는 명령은 돌리지 않으며 `tickets.py human-done`도 돌리지 "
-            "않는다. 관문은 이 단계를 '사람 차례'로만 보인다. 보고에 사람이 할 일을 어떻게 하면 되는지(명령·화면) 한 줄씩 적는다."
+            "않는다. 관문은 이 단계를 '사람 차례'로만 보인다. done-gate의 '되돌릴 수 없는 일이 있으면 BLOCKED'는 이 단계에 "
+            "쓰지 않는다: 관문이 '사람 차례'만 남기고 통과하면 BLOCKED로 보고하지 않는다(판정은 통과). "
+            "보고에 사람이 할 일을 어떻게 하면 되는지(명령·화면) 한 줄씩 적는다."
             "\n\n   ```human\n" + "\n".join(f"   {h.item} => {h.evidence}" for h in t.humans) + "\n   ```")
 
 
@@ -324,6 +326,9 @@ def build(a: argparse.Namespace) -> str:
                                                   + (" --no-review" if t.reviews else "") + no_human([t.id])
                                                   + f" --cwd . --base {base}"})
     if a.role == "verifier":
+        if T.linked_worktree(Path.cwd()):
+            raise PromptError("검수자 지시문은 worktree(서브에이전트 작업 폴더)에서 만들지 않아요. 검수 비밀값이 들어 있어요. "
+                              "통합 브랜치 폴더에서 돌려요")
         if not t.reviews:
             raise PromptError(f"티켓 {t.id}에 ```review 항목이 없어요. 검수자가 볼 것이 없어요")
         commit = commit_of(repo, a.source, "implementer 브랜치")
