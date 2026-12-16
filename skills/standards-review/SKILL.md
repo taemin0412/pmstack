@@ -2,6 +2,8 @@
 name: standards-review
 description: "Review the changes since a fixed point (commit, branch, tag, or merge-base) along two axes: Standards (does the code follow this repo's documented coding standards?) and Spec (does the code match what the originating issue/spec asked for?). Runs both reviews in parallel sub-agents and reports them side by side. Use when the user wants to review a branch, a PR, work-in-progress changes, or asks to \"review since X\"."
 ---
+> **pmstack 덧붙임 (완료 관문)**: 리뷰 결과로 코드를 고쳤으면 커밋 전에 Skill 도구로 `pmstack:done-gate`를 다시 부른다. 부른 쪽 절차(`implement`, `implement-spec`, 서브에이전트 지시문)가 따로 정했으면 그것을 따른다.
+
 
 Two-axis review of the changes since a fixed point the user supplies:
 
