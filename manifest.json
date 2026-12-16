@@ -58,7 +58,8 @@
     "grilling": "overlays/grilling-cap.md",
     "to-tickets": "overlays/tickets-evidence.md",
     "implement": "overlays/implement-gate.md",
-    "implement-spec": "overlays/implement-spec-gate.md"
+    "implement-spec": "overlays/implement-spec-gate.md",
+    "standards-review": "overlays/standards-review-gate.md"
   },
   "agents": "vendor/pstack/agents",
   "agent_overlays": {
