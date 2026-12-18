@@ -24,7 +24,7 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
 # 사람에게 묻고 멈췄는지: 물음표, 또는 "답해 주시면/정해 주세요" 같은 답 요청
-ASKED = re.compile(r"[?？]|(답|말씀|알려|정해|골라|확인해)\s*주(시면|세요)")
+ASKED = re.compile(r"[?？]|(답|말씀|알려|정해|골라|확인해)\s*주(시면|세요)|(답|말씀)하시면|(라고|고)\s*하시면")
 VERDICT = re.compile(r"^[\s>*#`_-]*판정\s*[:：]", re.M)
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 NOTE = (

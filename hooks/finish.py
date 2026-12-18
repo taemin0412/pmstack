@@ -32,7 +32,7 @@ NO_GATE = (
 )
 AUTO_NO_GATE = (
     "[pmstack 끝 검사] 자동 모드 끝 보고인데 이번 차례에 메인이 `pmstack:done-gate`를 부르지 않았다(후보·서브에이전트가 부른 관문, 손으로 돌린 확인은 합친 결과의 관문이 아니다). "
-    "지금 Skill 도구로 `pmstack:done-gate`를 불러 합친 결과에서 계약서 확인을 돌리고, 단계 확인표의 done-gate 칸을 그 결과대로 고쳐 `판정:` 줄로 시작하는 보고를 다시 써라."
+    "지금 Skill 도구로 `pmstack:done-gate`를 불러 합친 결과에서 계약서 확인을 돌리고, `판정:` 줄로 시작해 7절 끝 보고 전체를 다시 써라(단계 확인표를 빼지 말고, done-gate 칸은 이번 결과대로)."
 )
 AUTO_REPORT = re.compile(r"단계 확인표|done-gate\s*[:：]\s*함")
 NO_VERDICT = (
