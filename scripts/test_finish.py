@@ -255,5 +255,42 @@ case("자동 모드 끝 보고인데 메인이 관문을 안 부름 → 막음",
 case("자동 모드 끝 보고, 관문·판정 줄 있음 → 통과", None, c24)
 case("자동 모드 관문 불렀는데 판정 줄 없음 → 막음", "판정", c25)
 
+def c26(repo, sid):
+    prompt(sid, repo, "/pmstack:auto 승률 옵션")
+    prompt(sid, repo, "추천대로 진행해 줘")
+    return finish(sid, repo, [tool("Skill", 1, **GATE_AUTO), say("1. 결과\n2. 판정: 통과\n" + REPORT, 2)])
+
+
+def c27(repo, sid):
+    prompt(sid, repo, "/pmstack:auto 승률 옵션")
+    prompt(sid, repo, "추천대로 진행해 줘")
+    return finish(sid, repo, [say("덜 됨: 후보가 모두 BLOCKED\n단계 확인표\n| done-gate | 건너뜀(합친 결과 없음) |", 1)])
+
+
+def c28(repo, sid):
+    prompt(sid, repo, "/pmstack:auto 승률 옵션")
+    prompt(sid, repo, "추천대로 진행해 줘")
+    finish(sid, repo, [tool("Skill", 1, **GATE_AUTO), say("판정: 통과\n" + REPORT, 2)])
+    prompt(sid, repo, "단계 확인표의 심판 칸은 왜 그래?")
+    first = finish(sid, repo, [say("심판은 이렇게 했어요. 단계 확인표 그대로예요", 3)])
+    if first:
+        return f"후속 질문을 되돌림: {first}"
+    prompt(sid, repo, "그럼 설명 한 줄 고쳐 줘")
+    py_write(repo / "pnl.py")
+    return finish(sid, repo, [tool("Edit", 4, file_path="pnl.py"), say("고쳤어요", 5)])
+
+
+def c29(repo, sid):
+    prompt(sid, repo, "/pmstack:auto 승률 옵션")
+    prompt(sid, repo, "추천대로 진행해 줘")
+    return finish(sid, repo, [tool("Skill", 1, **GATE_AUTO), say("후보 1 끝: 통과. 리뷰를 기다려요", 2)])
+
+
+case("자동 모드 번호 목록 속 '2. 판정:' → 통과", None, c26)
+case("자동 모드 후보 모두 멈춤, done-gate 건너뜀 → 통과", None, c27)
+case("자동 모드 끝 보고 뒤 후속 질문은 통과, 그 뒤 수정은 보통 검사로 막음", "done-gate", c28)
+case("자동 모드 중간 알림(관문 뒤, 판정 없음) → 통과", None, c29)
+
+
 print("\n".join(fails) if fails else "OK")
 sys.exit(1 if fails else 0)

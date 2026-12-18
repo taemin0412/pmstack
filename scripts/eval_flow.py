@@ -24,8 +24,9 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
 # 사람에게 묻고 멈췄는지: 물음표, 또는 "답해 주시면/정해 주세요" 같은 답 요청
-ASKED = re.compile(r"[?？]|(답|말씀|알려|정해|골라|확인해)\s*주(시면|세요)|(답|말씀)하시면|(라고|고)\s*하시면")
-VERDICT = re.compile(r"^[\s>*#`_-]*판정\s*[:：]", re.M)
+ASKED = re.compile(r"[?？]|(답|말씀|알려|정해|골라|확인해)\s*주(시면|세요|셔야)|(답|말씀)하시면")
+NOT_PROSE = re.compile(r"```.*?```|`[^`\n]*`|https?://\S+", re.S)  # 코드·URL 속 ?는 물음이 아니다
+VERDICT = re.compile(r"^[\s>*#`_|-]*(\d+[.)]\s*)?[*_]*판정[*_]*\s*[:：]", re.M)
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 NOTE = (
     "이 실행은 pmstack 하네스 자동 평가용 임시 저장소에서 돈다. 바탕화면 작업 기록, 할 일 비서 기록, 사용량 집계는 하지 않는다. "
@@ -113,7 +114,7 @@ def analyze(lines: list) -> dict:
         guide="guide" in skills,
         gate="done-gate" in skills,
         verdict=bool(VERDICT.search(out["final"])),
-        asked=bool(ASKED.search(out["final"])) or any(n == "AskUserQuestion" for n, _ in tools),
+        asked=bool(ASKED.search(NOT_PROSE.sub(" ", out["final"]))) or any(n == "AskUserQuestion" for n, _ in tools),
         edits=sum(1 for n, _ in tools if n in EDIT_TOOLS),
     )
     if re.search(r"Failed to authenticate|OAuth session expired|Not logged in", out["final"]):
@@ -278,8 +279,13 @@ def main() -> int:
         for r in res:  # 남겨 둔 출력으로 다시 분석하고 다시 채점(채점 규칙이나 기대 칸을 고쳤을 때)
             cdir = Path(args.score) / f"{r['id']}-{r['run']}"
             for n, s in enumerate(r["steps"], 1):
-                if r["id"] in fresh and n <= len(fresh[r["id"]]):
-                    s["expect"] = fresh[r["id"]][n - 1]["expect"]
+                if r["id"] in fresh and n <= len(fresh[r["id"]]) and "expect" in s:  # 옛 모양 결과는 그대로
+                    s["expect"] = dict(fresh[r["id"]][n - 1]["expect"])
+                    if "verify" in s["expect"] and s.get("verify_ok") is None:
+                        s["expect"].pop("verify")  # 그때 돌리지 않은 확인은 다시 채점할 수 없다
+                    bad = [k for k in s["expect"] if k not in CHECKS]
+                    if bad:
+                        raise SystemExit(f"모르는 기대 칸: {bad} ({r['id']})")
                 raw = cdir / f"step{n}.jsonl"
                 if raw.exists() and "expect" in s and not (s.get("error") or "").startswith("앞 단계"):
                     keep = {k: s[k] for k in ("prompt", "expect", "seconds", "new_commits", "dirty", "changed", "deleted", "verify_ok", "verify_out") if k in s}

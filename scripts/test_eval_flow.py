@@ -66,6 +66,13 @@ if not ok_ or bad_:
     fails.append(f"run_verify: {outs_}")
 if ev.score(dict(step, verify_ok=False), {"verify": True})["verify"]["ok"]:
     fails.append("verify 실패를 통과로 셈")
+for txt, want in [("다시 돌리자고 하시면 그렇게 할게요.", False), ("자료: https://x.com/a?b=1", False), ("`a ? b : c` 식이에요.", False),
+                  ("세 가지를 정해 주셔야 이어갈 수 있어요.", True), ("어느 쪽으로 할까요?", True), ("\"추천대로\"라고 답하시면 시작해요.", True)]:
+    if bool(ev.ASKED.search(ev.NOT_PROSE.sub(" ", txt))) != want:
+        fails.append(f"ASKED 오판: {txt}")
+for txt in ("2. 판정: 통과", "**판정**: 통과", "| 판정: 통과"):
+    if not ev.VERDICT.search(txt):
+        fails.append(f"VERDICT 놓침: {txt}")
 try:
     ev.score(step, {"없는칸": 1})
     fails.append("모르는 기대 칸을 막지 않음")

@@ -22,7 +22,7 @@ import turnstate  # noqa: E402
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 SHELL_TOOLS = {"Bash", "PowerShell"}
-VERDICT = re.compile(r"^[\s>*#`_-]*판정\s*[:：]", re.M)
+VERDICT = re.compile(r"^[\s>*#`_|-]*(\d+[.)]\s*)?[*_]*판정[*_]*\s*[:：]", re.M)  # "2. 판정:", "**판정**:"도
 TAIL_BYTES = 16 * 1024 * 1024
 
 NO_GATE = (
@@ -32,9 +32,10 @@ NO_GATE = (
 )
 AUTO_NO_GATE = (
     "[pmstack 끝 검사] 자동 모드 끝 보고인데 이번 차례에 메인이 `pmstack:done-gate`를 부르지 않았다(후보·서브에이전트가 부른 관문, 손으로 돌린 확인은 합친 결과의 관문이 아니다). "
-    "지금 Skill 도구로 `pmstack:done-gate`를 불러 합친 결과에서 계약서 확인을 돌리고, `판정:` 줄로 시작해 7절 끝 보고 전체를 다시 써라(단계 확인표를 빼지 말고, done-gate 칸은 이번 결과대로)."
+    "지금 Skill 도구로 `pmstack:done-gate`를 불러 합친 결과에서 계약서 확인을 돌리고, `판정:` 줄로 시작해 7절 끝 보고 전체를 다시 써라(단계 확인표를 빼지 말고, done-gate 칸은 이번 결과대로). 합친 결과가 없어 관문을 돌릴 수 없으면 done-gate 칸을 \"건너뜀(이유)\"로 고치고 끝내도 된다."
 )
-AUTO_REPORT = re.compile(r"단계 확인표|done-gate\s*[:：]\s*함")
+AUTO_REPORT = re.compile(r"단계 확인표|done-gate\W{0,6}(함|건너)")
+AUTO_GATE_DONE = re.compile(r"done-gate\W{0,6}함")  # 표·목록 어느 모양이든 "done-gate … 함"
 NO_VERDICT = (
     "[pmstack 끝 검사] `pmstack:done-gate`를 불렀는데 마지막 보고에 `판정:` 줄이 없다. "
     "보고를 `판정: 통과` / `판정: 통과(커밋 전 확인)` / `판정: 멈췄어요(<이유>)` 줄로 시작해 다시 써라. 다른 지시가 요구하는 줄(점검 등)은 그 아래에 붙인다."
@@ -90,6 +91,16 @@ def inside(path: str, cwd: str, top: str | None) -> bool:
         return False
 
 
+def last_text(entries: list, since: datetime) -> str:
+    out = ""
+    for e in entries:
+        t = when(e)
+        if t is not None and t >= since and e.get("type") == "assistant" and not e.get("isSidechain"):
+            txt = text_of((e.get("message") or {}).get("content"))
+            out = txt if txt.strip() else out
+    return out
+
+
 def judge(entries: list, since: datetime, changed: bool, cwd: str, top: str | None, last_message: str | None = None,
           flow: str | None = None) -> str | None:
     """이번 차례(since 뒤) 기록과 저장소 변화로 막을 이유를 고른다."""
@@ -114,8 +125,10 @@ def judge(entries: list, since: datetime, changed: bool, cwd: str, top: str | No
                 acted = True
     if last_message is not None and last_message.strip():
         last_text = last_message
-    if flow == "auto":  # 자동 모드: 작업은 다른 worktree에 있으니 끝 보고를 쓸 때 관문을 불렀는지만 본다
-        if AUTO_REPORT.search(last_text) and not gate:
+    if flow == "auto":  # 자동 모드: 작업은 다른 worktree에 있으니 끝 보고를 쓸 때만 본다(질문·중간 알림은 통과)
+        if not AUTO_REPORT.search(last_text):
+            return None
+        if AUTO_GATE_DONE.search(last_text) and not gate:
             return AUTO_NO_GATE
     elif changed and acted and not gate:
         return NO_GATE
@@ -142,10 +155,13 @@ def main() -> int:
             now = turnstate.content(state["top"], state["head"])
             changed = now is not None and now != state["fp"]
         cwd = str(data.get("cwd") or os.getcwd())
-        reason = judge(read_tail(data["transcript_path"]), datetime.fromisoformat(state["ts"]), changed, cwd,
-                       state.get("top"), data.get("last_assistant_message"), state.get("flow"))
+        entries, since = read_tail(data["transcript_path"]), datetime.fromisoformat(state["ts"])
+        reason = judge(entries, since, changed, cwd, state.get("top"), data.get("last_assistant_message"), state.get("flow"))
         if reason:
             state["finish_blocked"] = state["ts"]
+            turnstate.save(sid, state)
+        elif state.get("flow") == "auto" and AUTO_REPORT.search(str(data.get("last_assistant_message") or last_text(entries, since))):
+            state["flow"] = None  # 자동 모드 끝 보고가 나갔다: 뒤의 후속 질문·수정은 보통 차례로 검사한다
             turnstate.save(sid, state)
     except Exception:  # 검사 도구가 고장 나도 사람의 일을 막지 않는다.
         return 0

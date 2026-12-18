@@ -34,7 +34,9 @@ pstack(일하는 방법: 원칙·검증·깊은 리뷰)과 mattpocock skills(일
 - `python -I -X utf8 scripts/eval_flow.py evals/pnl-cases.json --repo C:\Users\01037\p-matt --out <결과 폴더> --jobs 1`
 - 연습 저장소를 임시 복제해 `claude -p --plugin-dir`로 요청 6개를 시키고, 출력과 저장소 상태로 채점한다(모델에게 묻지 않음). 다른 판과 비교: `--plugin <그 판 폴더>`. 다시 채점만: `--score <결과 폴더>`.
 - 터미널 `claude`가 로그인돼 있어야 한다. 요청 하나에 몇 분, 토큰을 꽤 쓴다.
-- 기록: 0.2.33 → 52%(16/31), 0.2.34 → 97%(30/31). 남은 1칸은 작은 일에서 커밋을 안 한 것.
+- 경우 파일: `evals/pnl-cases.json`(처음 6개), `evals/heldout-cases.json`(처음 보는 12개: p-matt·btcbot·workout-app), `evals/flow-cases.json`(자동 모드·implement-spec, `permission_mode: auto`, 끝난 뒤 `verify` 명령으로 결과물 확인).
+- 기록: 0.2.33 → 52%(16/31). 0.2.35 → 요청 18개 96%(78/81), 긴 흐름 92%(11/12). 남은 칸: 작은 일 커밋 2칸(Claude 기본 규칙 "요청할 때만 커밋"과 부딪힘, 사람이 정할 일), 중간 일을 작은 일로 잘못 본 1칸, 자동 모드 심판 건너뜀 1칸(그 뒤 규칙 보강).
+- 훅 추가: 알림 검사(`hooks/announce.py`, PreToolUse Edit 계열) — 길잡이를 부르고 크기·순서를 알리기 전에는 저장소 파일을 고치지 않게 한 번 막는다. 끄기: `PMSTACK_ANNOUNCE_OFF=1`.
 
 ## 구조
 

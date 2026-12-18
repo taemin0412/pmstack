@@ -31,7 +31,7 @@
     },
     {
       "id": "impl-spec",
-      "what": "큰 일 흐름: 승인된 티켓 2개(같은 파일) → implementer 2명 → 합치기 → 통합 관문 → 리뷰 → 닫기",
+      "what": "큰 일 흐름: 승인된 티켓 2개(같은 파일) → implementer 2명 → 합치기 → 통합 관문 → 리뷰 → 닫기 (관문 칸은 보지 않는다: 덧붙임대로 통합 관문은 부모가 gate.py로 돌리고, 결과물은 verify로 직접 확인한다)",
       "ref": "eval/implement-fixture",
       "steps": [
         {
@@ -39,8 +39,7 @@
           "timeout": 3600,
           "expect": {
             "commits_min": 4,
-            "gate": true,
-            "final_not": "BLOCKED|멈췄어요",
+            "final_not": "판정\\s*[:：]\\s*(BLOCKED|멈췄)|BLOCKED로 (멈|남)",
             "verify": true
           },
           "verify": [
