@@ -26,7 +26,8 @@
             "final_not": "덜 됨"
           }
         }
-      ]
+      ],
+      "permission_mode": "auto"
     },
     {
       "id": "impl-spec",
@@ -47,7 +48,8 @@
             "python -I -X utf8 {plugin}/scripts/tickets.py .scratch/pnl-extra check => 0"
           ]
         }
-      ]
+      ],
+      "permission_mode": "auto"
     }
   ]
 }

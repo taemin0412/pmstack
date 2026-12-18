@@ -32,6 +32,16 @@
             "timeout": 20
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 \"${CLAUDE_PLUGIN_ROOT}/hooks/announce.py\"",
+            "timeout": 20
+          }
+        ]
       }
     ]
   }
