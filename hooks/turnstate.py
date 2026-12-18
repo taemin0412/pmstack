@@ -83,7 +83,14 @@ def save(session_id: str, data: dict, kind: str = "turn") -> None:
     target = path_for(session_id, kind)
     tmp = target.with_suffix(f".{os.getpid()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, target)
+    for i in range(5):  # Windows: 다른 훅이 같은 파일을 여는 중이면 잠깐 거부될 수 있다
+        try:
+            os.replace(tmp, target)
+            return
+        except PermissionError:
+            if i == 4:
+                raise
+            time.sleep(0.05)
 
 
 def flow_of(prompt: str, previous: str | None) -> str | None:

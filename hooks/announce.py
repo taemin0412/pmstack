@@ -29,7 +29,7 @@ EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 NO_GUIDE = (
     "[pmstack 알림 검사] 이 세션에서 아직 길잡이(pmstack:guide)를 부르지 않고 저장소 파일을 고치려 한다. "
     "이 폴더는 파일을 바꾸는 일이면 먼저 Skill 도구로 `pmstack:guide`를 부른다(args에 사용자 요청 그대로). "
-    "길잡이가 정한 크기와 순서를 사람에게 한 줄로 알린 뒤 이어서 고친다. 이 검사는 요청마다 두 번까지 막는다."
+    "길잡이가 정한 크기와 순서를 사람에게 한 줄로 알린 뒤 이어서 고친다. 이 검사는 요청마다 몇 번만 막는다(한꺼번에 낸 편집은 한 번으로 센다)."
 )
 
 REASON = (
@@ -79,7 +79,8 @@ def main() -> int:
         fresh["announced" if said else "announce_blocked"] = state["ts"]
         if not said:
             now = time.time()
-            if now - float(fresh.get("announce_at") or 0) >= float(os.environ.get("PMSTACK_ANNOUNCE_BATCH", "4")):
+            last = float(fresh.get("announce_at") or 0)
+            if now < last or now - last >= float(os.environ.get("PMSTACK_ANNOUNCE_BATCH", "4")):  # 시계가 뒤로 가도 센다
                 fresh["announce_n"], fresh["announce_at"] = blocks + 1, now  # 한꺼번에 낸 편집(몇 초 안)은 한 번으로 센다
         turnstate.save(sid, fresh)
         if said:

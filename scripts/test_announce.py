@@ -78,7 +78,7 @@ case("한 번 막힌 뒤 크기를 알리면 → 통과", None, said_after)
 
 def batch(repo, sid):
     start(repo, sid)
-    got = [edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], path=f"f{i}.txt") for i in range(4)]
+    got = [edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], path=f"f{i}.txt", env_extra={"PMSTACK_ANNOUNCE_BATCH": "60"}) for i in range(4)]
     return None if all(got) else f"한꺼번에 낸 편집 중 통과한 것이 있음: {got}"
 
 
