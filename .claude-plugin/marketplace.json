@@ -1,8 +1,8 @@
 {
   "name": "pmstack-local",
-  "owner": { "name": "local" },
+  "owner": { "name": "taemin0412" },
   "description": "이 PC 전용 로컬 마켓플레이스",
   "plugins": [
-    { "name": "pmstack", "source": "./", "version": "0.2.38", "description": "pstack + mattpocock skills 합본" }
+    { "name": "pmstack", "source": "./", "version": "0.2.39", "description": "pstack + mattpocock skills 합본" }
   ]
 }
