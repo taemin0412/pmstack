@@ -12,7 +12,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,6 +22,12 @@ from finish import read_tail, text_of, when  # noqa: E402
 SIZE = re.compile(r"(작은|중간)\s*일|큰\s*일(?!\s*(났|이\s*났|나))|조사\s*[·ㆍ.]?\s*문서|단계\s*밖")  # "큰일 났어요"는 빼고
 GUIDE_CMD = re.compile(r"^\s*/(pmstack:)?guide\b")
 EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+NO_GUIDE = (
+    "[pmstack 알림 검사] 이 세션에서 아직 길잡이(pmstack:guide)를 부르지 않고 저장소 파일을 고치려 한다. "
+    "이 폴더는 파일을 바꾸는 일이면 먼저 Skill 도구로 `pmstack:guide`를 부른다(args에 사용자 요청 그대로). "
+    "길잡이가 정한 크기와 순서를 사람에게 한 줄로 알린 뒤 이어서 고친다. 이 검사는 요청마다 한 번만 막는다."
+)
+
 REASON = (
     "[pmstack 알림 검사] `pmstack:guide`를 불렀는데 아직 일의 크기와 순서를 알리지 않고 파일을 고치려 한다. "
     "먼저 한 줄로 알려라: 작은 일이면 확인 내용(명령과 기대 값)까지, 중간 일이면 만들기 전에 `pmstack:grilling`으로 "
@@ -56,8 +62,9 @@ def main() -> int:
         if guided and not said:
             time.sleep(0.3)  # 같은 답의 알림 글이 아직 기록 파일에 안 써졌을 수 있다
             said = seen(data["transcript_path"], datetime.fromisoformat(state["ts"]))[1]
-        if not guided:
-            return 0
+        if not guided and seen(data["transcript_path"], datetime.fromtimestamp(0, timezone.utc)
+                               if datetime.fromisoformat(state["ts"]).tzinfo else datetime(1970, 1, 1))[0]:
+            return 0  # 앞 차례에서 길잡이를 불렀다: 그 일의 후속("값이 달라요")으로 본다
         fresh = turnstate.load(sid) or {}
         if fresh.get("ts") != state["ts"]:
             return 0  # 그사이 새 요청이 들어왔다
@@ -67,7 +74,8 @@ def main() -> int:
             return 0
     except Exception:  # 검사 도구가 고장 나도 사람의 일을 막지 않는다.
         return 0
-    out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": REASON}}
+    out = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                  "permissionDecisionReason": REASON if guided else NO_GUIDE}}
     sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
     return 0
 
