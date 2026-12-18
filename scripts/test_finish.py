@@ -285,5 +285,36 @@ for bad in (b"", b"not json", json.dumps({"session_id": "없음", "transcript_pa
         fails.append(f"고장 입력 {bad[:20]!r}에서 조용히 통과하지 않음: {r.returncode} {r.stdout!r}")
 
 shutil.rmtree(TMP, ignore_errors=True)
+
+
+GATE_AUTO = {"skill": "pmstack:done-gate"}
+REPORT = "결과: auto/x 브랜치\n단계 확인표\n- done-gate: 함\n- 리뷰: 함"
+
+
+def c23(repo, sid):
+    prompt(sid, repo, "/pmstack:auto 승률 옵션")
+    first = finish(sid, repo, [say("질문 3개예요. 답해 주세요")])
+    if first:
+        return f"자동 모드 질문 차례를 막음: {first}"
+    prompt(sid, repo, "추천대로 진행해 줘")
+    return finish(sid, repo, [tool("Agent", 1, description="후보 1"), tool("Bash", 2, command="python check.py"), say(REPORT, 3)])
+
+
+def c24(repo, sid):
+    prompt(sid, repo, "/pmstack:auto 승률 옵션")
+    prompt(sid, repo, "추천대로 진행해 줘")
+    return finish(sid, repo, [tool("Agent", 1, description="후보 1"), tool("Skill", 2, **GATE_AUTO), say("판정: 통과\n" + REPORT, 3)])
+
+
+def c25(repo, sid):
+    prompt(sid, repo, "/pmstack:auto 승률 옵션")
+    prompt(sid, repo, "추천대로 진행해 줘")
+    return finish(sid, repo, [tool("Skill", 1, **GATE_AUTO), say(REPORT, 2)])
+
+
+case("자동 모드 끝 보고인데 메인이 관문을 안 부름 → 막음", "자동 모드", c23)
+case("자동 모드 끝 보고, 관문·판정 줄 있음 → 통과", None, c24)
+case("자동 모드 관문 불렀는데 판정 줄 없음 → 막음", "판정", c25)
+
 print("\n".join(fails) if fails else "OK")
 sys.exit(1 if fails else 0)

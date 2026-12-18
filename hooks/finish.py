@@ -5,7 +5,8 @@
   `pmstack:done-gate`를 부르지 않았으면 되돌려 보낸다. 커밋만 한 것은 바뀐 것이 아니다.
 - done-gate를 불렀는데 마지막 답에 `판정:` 줄이 없으면 되돌려 보낸다.
 - 사람 요청 하나에 한 번만 막는다(그 뒤 알림 차례에도 다시 막지 않는다). stop_hook_active면 통과.
-- 건너뛰는 때: 사람이 자기 절차가 있는 명령(/pmstack:to-spec·to-tickets·implement-spec·auto 등)으로 시작한 흐름,
+- 자동 모드(/pmstack:auto)는 끝 보고(단계 확인표)를 쓸 때 메인이 관문을 불렀는지와 `판정:` 줄만 본다.
+- 건너뛰는 때: 사람이 자기 절차가 있는 다른 명령(/pmstack:to-spec·to-tickets·implement-spec 등)으로 시작한 흐름,
   입구 기록이 없을 때, 환경변수 PMSTACK_FINISH_OFF=1, 무엇이든 읽지 못할 때(항상 종료 코드 0).
 - 알려진 한계: 다른 브랜치에 커밋하고 원래 브랜치로 돌아오면 작업 트리 내용이 처음과 같아 못 잡는다(pmstack 흐름은 작업 브랜치에 머문다).
 """
@@ -29,6 +30,11 @@ NO_GATE = (
     "지금 Skill 도구로 `pmstack:done-gate`를 불러 확인 방법을 실제로 돌리고, 사람에게 보내는 보고를 `판정:` 줄로 시작해 다시 써라. "
     "아직 끝난 일이 아니면(질문하고 멈추는 중, 리뷰를 기다리는 중) 또는 내가 바꾼 것이 아니면(다른 세션, 사람이 시킨 git 작업) 그 사실을 한 줄로 쓰고 끝내도 된다."
 )
+AUTO_NO_GATE = (
+    "[pmstack 끝 검사] 자동 모드 끝 보고인데 이번 차례에 메인이 `pmstack:done-gate`를 부르지 않았다(후보·서브에이전트가 부른 관문, 손으로 돌린 확인은 합친 결과의 관문이 아니다). "
+    "지금 Skill 도구로 `pmstack:done-gate`를 불러 합친 결과에서 계약서 확인을 돌리고, 단계 확인표의 done-gate 칸을 그 결과대로 고쳐 `판정:` 줄로 시작하는 보고를 다시 써라."
+)
+AUTO_REPORT = re.compile(r"단계 확인표|done-gate\s*[:：]\s*함")
 NO_VERDICT = (
     "[pmstack 끝 검사] `pmstack:done-gate`를 불렀는데 마지막 보고에 `판정:` 줄이 없다. "
     "보고를 `판정: 통과` / `판정: 통과(커밋 전 확인)` / `판정: 멈췄어요(<이유>)` 줄로 시작해 다시 써라. 다른 지시가 요구하는 줄(점검 등)은 그 아래에 붙인다."
@@ -84,7 +90,8 @@ def inside(path: str, cwd: str, top: str | None) -> bool:
         return False
 
 
-def judge(entries: list, since: datetime, changed: bool, cwd: str, top: str | None, last_message: str | None = None) -> str | None:
+def judge(entries: list, since: datetime, changed: bool, cwd: str, top: str | None, last_message: str | None = None,
+          flow: str | None = None) -> str | None:
     """이번 차례(since 뒤) 기록과 저장소 변화로 막을 이유를 고른다."""
     gate = acted = False
     last_text = ""
@@ -107,7 +114,10 @@ def judge(entries: list, since: datetime, changed: bool, cwd: str, top: str | No
                 acted = True
     if last_message is not None and last_message.strip():
         last_text = last_message
-    if changed and acted and not gate:
+    if flow == "auto":  # 자동 모드: 작업은 다른 worktree에 있으니 끝 보고를 쓸 때 관문을 불렀는지만 본다
+        if AUTO_REPORT.search(last_text) and not gate:
+            return AUTO_NO_GATE
+    elif changed and acted and not gate:
         return NO_GATE
     if gate and not VERDICT.search(last_text):
         return NO_VERDICT
@@ -123,7 +133,7 @@ def main() -> int:
             return 0
         sid = str(data.get("session_id") or "")
         state = turnstate.load(sid)
-        if not state or not state.get("ts") or state.get("flow") in turnstate.OWN_FLOWS:
+        if not state or not state.get("ts") or (state.get("flow") in turnstate.OWN_FLOWS and state.get("flow") != "auto"):
             return 0
         if state.get("finish_blocked") == state["ts"]:
             return 0  # 이 요청에서는 이미 한 번 막았다
@@ -133,7 +143,7 @@ def main() -> int:
             changed = now is not None and now != state["fp"]
         cwd = str(data.get("cwd") or os.getcwd())
         reason = judge(read_tail(data["transcript_path"]), datetime.fromisoformat(state["ts"]), changed, cwd,
-                       state.get("top"), data.get("last_assistant_message"))
+                       state.get("top"), data.get("last_assistant_message"), state.get("flow"))
         if reason:
             state["finish_blocked"] = state["ts"]
             turnstate.save(sid, state)

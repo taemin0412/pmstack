@@ -54,6 +54,18 @@ expect_ok = {"entry": True, "commits_min": True, "commits_max": False, "changed"
 for k, v in expect_ok.items():
     if r[k]["ok"] != v:
         fails.append(f"score {k}: 기대 ok={v}, 실제 {r[k]}")
+r2 = ev.score(step, {"final_has": r"^\**판정", "final_not": "덜 됨"})
+if not (r2["final_has"]["ok"] and r2["final_not"]["ok"]):
+    fails.append(f"final_has/final_not: {r2}")
+r3 = ev.score(dict(step, final="덜 됨: 리뷰 건너뜀"), {"final_not": "덜 됨"})
+if r3["final_not"]["ok"]:
+    fails.append("final_not이 있는 글을 통과시킴")
+ok_, outs_ = ev.run_verify(Path(__file__).resolve().parent, ['python -c "pass" => 0', 'python -c "import sys; sys.exit(2)" => 2'], Path("."))
+bad_, _ = ev.run_verify(Path(__file__).resolve().parent, ['python -c "import sys; sys.exit(1)" => 0'], Path("."))
+if not ok_ or bad_:
+    fails.append(f"run_verify: {outs_}")
+if ev.score(dict(step, verify_ok=False), {"verify": True})["verify"]["ok"]:
+    fails.append("verify 실패를 통과로 셈")
 try:
     ev.score(step, {"없는칸": 1})
     fails.append("모르는 기대 칸을 막지 않음")

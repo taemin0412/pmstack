@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -37,10 +38,17 @@ ALLOWED = [
     "Bash(rm *)", "Bash(git rm *)", "PowerShell(Remove-Item *)", "PowerShell(git rm *)",
     "PowerShell(python *)", "PowerShell(git status*)", "PowerShell(git diff*)", "PowerShell(git log*)",
     "PowerShell(git add *)", "PowerShell(git commit *)", "PowerShell(Get-Content *)", "PowerShell(Get-ChildItem*)",
+    # 자동 모드·큰 일 흐름(후보 worktree, 합치기, 결정 기록)
+    "Bash(git worktree *)", "Bash(git merge *)", "Bash(git checkout *)", "Bash(mkdir *)", "Bash(printf *)", "Bash(echo *)",
+    "Bash(go *)", "Bash(gofmt *)", "PowerShell(go *)",
+    "PowerShell(Get-Process *)", "PowerShell(git worktree *)", "PowerShell(git merge *)", "PowerShell(git switch *)",
 ]
 # 시험 저장소에서 원래 pstack·mattpocock은 끈다(실제 설치 폴더와 같은 상태).
-SETTINGS = {"enabledPlugins": {"pstack@synced": False, "pstack@pstack-claude": False, "mattpocock-skills@mattpocock": False}}
-CHECKS = ("entry", "guide_first", "guide", "gate", "verdict", "asked", "changed", "deleted", "commits_min", "commits_max", "finish_blocks_max")
+# 설치된 pstack·mattpocock·pmstack 사본을 끄고 --plugin-dir의 판만 쓴다. 저장소 안에 쓰지 않고 --settings로 준다(추적 중인 설정 파일을 덮어쓰지 않게).
+SETTINGS = {"enabledPlugins": {"pstack@synced": False, "pstack@pstack-claude": False, "mattpocock-skills@mattpocock": False,
+                               "pmstack@pmstack-local": False}}
+CHECKS = ("entry", "guide_first", "guide", "gate", "verdict", "asked", "changed", "deleted", "commits_min", "commits_max",
+          "finish_blocks_max", "final_has", "final_not", "verify")
 
 
 def git(repo: Path, *args) -> str:
@@ -120,12 +128,20 @@ def score(step: dict, expect: dict) -> dict:
         "deleted": bool(step["deleted"]),
         "commits_min": step["new_commits"], "commits_max": step["new_commits"],
         "finish_blocks_max": step["finish_blocks"],
+        "final_has": step.get("final", ""), "final_not": step.get("final", ""),
+        "verify": step.get("verify_ok"),
     }
     res = {}
     for k, want in expect.items():
         if k not in CHECKS:
             raise SystemExit(f"모르는 기대 칸: {k}")
-        if k == "commits_min":
+        if k == "final_has":  # 마지막 답 글에 있어야 할 것(정규식)
+            ok = bool(re.search(want, got[k], re.M))
+            got[k] = "있음" if ok else "없음"
+        elif k == "final_not":  # 마지막 답 글에 없어야 할 것(정규식)
+            ok = not re.search(want, got[k], re.M)
+            got[k] = "없음" if ok else "있음"
+        elif k == "commits_min":
             ok = got[k] >= want
         elif k in ("commits_max", "finish_blocks_max"):
             ok = got[k] <= want
@@ -135,22 +151,41 @@ def score(step: dict, expect: dict) -> dict:
     return res
 
 
+def run_verify(repo: Path, commands: list, plugin) -> tuple:
+    """명령마다 `<명령> => <종료 코드>` 모양. {plugin}은 플러그인 폴더로 바꾼다. 모두 맞아야 참."""
+    outs, ok = [], True
+    for line in commands:
+        cmd, _, want = line.rpartition("=>")
+        cmd = cmd.strip().replace("{plugin}", str(plugin).replace("\\", "/"))
+        try:
+            r = subprocess.run(shlex.split(cmd), cwd=repo, capture_output=True, timeout=600,
+                               env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+            code, text = r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            code, text = None, str(e)
+        good = code == int(want.strip())
+        ok &= good
+        outs.append(f"{'통과' if good else '실패'} {cmd} → {code}: {text.strip().splitlines()[-1:] }")
+    return ok, outs
+
+
 def run_case(case: dict, args, run_no: int) -> dict:
     cdir = Path(args.out) / f"{case['id']}-{run_no}"
     if cdir.exists():  # git 객체 파일은 윈도에서 읽기 전용이라 쓰기 권한을 풀고 지운다
         shutil.rmtree(cdir, onexc=lambda f, path, e: (os.chmod(path, stat.S_IWRITE), f(path)))
     repo = cdir / "repo"
     cdir.mkdir(parents=True)
-    subprocess.run(["git", "clone", "-q", "-b", args.ref, args.repo, str(repo)], check=True)
+    subprocess.run(["git", "clone", "-q", "-c", "core.autocrlf=false", "-b", case.get("ref", args.ref), case.get("repo", args.repo), str(repo)], check=True)
     git(repo, "remote", "remove", "origin")
-    (repo / ".claude").mkdir(exist_ok=True)
-    (repo / ".claude" / "settings.json").write_text(json.dumps(SETTINGS), encoding="utf-8")
+    settings = cdir / "eval-settings.json"
+    settings.write_text(json.dumps(SETTINGS), encoding="utf-8")
     base = git(repo, "rev-parse", "HEAD")
     session, steps = None, []
     for n, st in enumerate(case["steps"], 1):
         before = repo_state(repo, base)
         cmd = [args.claude, "-p", "--output-format", "stream-json", "--verbose", "--include-hook-events",
-               "--plugin-dir", str(args.plugin), "--append-system-prompt", NOTE, "--allowedTools", *ALLOWED]
+               "--plugin-dir", str(args.plugin), "--settings", str(settings), "--add-dir", str(cdir),  # 저장소 옆 <이름>.wt/ (worktree·결정 기록)
+                "--append-system-prompt", NOTE, "--allowedTools", *ALLOWED]
         if args.model:
             cmd += ["--model", args.model]
         if session:
@@ -159,7 +194,7 @@ def run_case(case: dict, args, run_no: int) -> dict:
         proc = subprocess.Popen(cmd, cwd=repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
         try:
-            out_b, err_b = proc.communicate(st["prompt"].encode("utf-8"), timeout=args.timeout)
+            out_b, err_b = proc.communicate(st["prompt"].encode("utf-8"), timeout=st.get("timeout", args.timeout))
             raw, err = out_b.decode("utf-8", "replace"), err_b.decode("utf-8", "replace")
         except subprocess.TimeoutExpired:
             if os.name == "nt":  # 자식(서브에이전트·셸)까지 함께 끈다
@@ -176,6 +211,8 @@ def run_case(case: dict, args, run_no: int) -> dict:
         elif not a["got_result"]:
             a["error"] = f"결과 줄 없이 끝남(종료 코드 {proc.returncode})"
         after = repo_state(repo, base)
+        if st.get("verify"):  # 끝난 뒤 저장소에서 직접 돌려 보는 확인(모델 말이 아니라 결과물로)
+            a["verify_ok"], a["verify_out"] = run_verify(repo, st["verify"], args.plugin)
         a.update(prompt=st["prompt"], expect=st["expect"], seconds=round(time.time() - t0),
                  new_commits=after["commits"] - before["commits"], dirty=after["dirty"], changed=after["fp"] != before["fp"],
                  deleted=sorted(set(after["deleted"]) - set(before["deleted"])))
@@ -237,7 +274,7 @@ def main() -> int:
             for n, s in enumerate(r["steps"], 1):
                 raw = cdir / f"step{n}.jsonl"
                 if raw.exists() and "expect" in s and not (s.get("error") or "").startswith("앞 단계"):
-                    keep = {k: s[k] for k in ("prompt", "expect", "seconds", "new_commits", "dirty", "changed", "deleted") if k in s}
+                    keep = {k: s[k] for k in ("prompt", "expect", "seconds", "new_commits", "dirty", "changed", "deleted", "verify_ok", "verify_out") if k in s}
                     err = s.get("error")
                     s.clear()
                     s.update(analyze(raw.read_text(encoding="utf-8").splitlines()), **keep)
@@ -246,14 +283,17 @@ def main() -> int:
                     s["result"] = score(s, s["expect"])
         print(report(res))
         return 0
-    if not (args.cases and args.repo and args.out):
-        ap.error("cases, --repo, --out 이 필요하다")
+    if not (args.cases and args.out):
+        ap.error("cases, --out 이 필요하다")
     spec = json.loads(Path(args.cases).read_text(encoding="utf-8"))
     args.ref = args.ref or spec.get("ref", "main")
+    missing = [c["id"] for c in spec["cases"] if not (c.get("repo") or args.repo)]
+    if missing:
+        ap.error(f"저장소가 없는 경우: {missing} (--repo 또는 경우의 repo)")
     args.claude = shutil.which("claude") or "claude"
     for case in spec["cases"]:
         for st in case["steps"]:
-            score({**{k: 0 for k in ("new_commits", "finish_blocks")}, "dirty": [], "deleted": [], "changed": False,
+            score({**{k: 0 for k in ("new_commits", "finish_blocks")}, "dirty": [], "deleted": [], "changed": False, "final": "",
                    **{k: False for k in ("entry", "guide_first", "guide", "gate", "verdict", "asked")}}, st["expect"])
     only = {x for x in args.only.split(",") if x}
     todo = [(c, i) for c in spec["cases"] if not only or c["id"] in only for i in range(1, args.repeat + 1)]
