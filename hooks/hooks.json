@@ -6,7 +6,30 @@
           {
             "type": "command",
             "command": "python -I -X utf8 \"${CLAUDE_PLUGIN_ROOT}/hooks/entry.py\"",
-            "timeout": 10
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 \"${CLAUDE_PLUGIN_ROOT}/hooks/finish.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"",
+            "timeout": 20
           }
         ]
       }

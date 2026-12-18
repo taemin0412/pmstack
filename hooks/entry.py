@@ -3,6 +3,7 @@
 슬래시 명령 없이 말로 시켜도 길잡이(pmstack:guide)가 켜지게, 요청마다 한 줄 알림을 붙인다.
 - 슬래시 명령(/...)으로 시작하는 메시지에는 붙이지 않는다(이미 스킬이 정해짐).
 - 통째로 <태그>…</태그> 모양인 메시지(앱이 붙인 작업 완료 알림 등)에도 붙이지 않는다.
+- 사람 요청마다 저장소 상태 지문을 남긴다(끝 검사 훅 finish.py가 비교한다, turnstate.py).
 - 환경변수 PMSTACK_ENTRY_OFF=1 이면 끈다.
 - 입력을 읽지 못해도 사용자의 요청을 막지 않는다(항상 종료 코드 0).
 """
@@ -10,9 +11,13 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import turnstate  # noqa: E402
 
 NOTE = (
-    "[pmstack 입구] 이 폴더는 pmstack을 쓴다. 이 메시지가 무언가를 만들거나 고치거나 문서를 쓰라는 요청이고, "
+    "[pmstack 입구] 이 폴더는 pmstack을 쓴다. 이 메시지가 무언가를 만들거나 고치거나 문서를 쓰라는 요청(주석 한 줄처럼 아주 작아도 파일을 바꾸면 해당)이고, "
     "새 일이면(이 대화에서 아직 `pmstack:guide`를 부르지 않았거나, 앞 일을 보고로 끝낸 뒤 온 다른 일이면) 다른 일보다 먼저 Skill 도구로 `pmstack:guide`를 "
     "부르고(args에 사용자 요청 그대로) 그 흐름을 따른다. 부르지 않는 때: 질문·설명·조회만일 때, "
     "이미 다른 pmstack 스킬(auto, grilling, implement-spec 등)이 돌고 있을 때, 내가 방금 한 질문·선택지에 답하거나 방금 보고한 일에 대한 말(\"했어\", \"되돌려 줘\", \"값이 달라요\", \"안 돼\"·\"안 보여\" 신고)일 때. "
@@ -33,7 +38,13 @@ def main() -> int:
     if not isinstance(data, dict) or not isinstance(data.get("prompt"), str):
         return 0
     prompt = data["prompt"].lstrip()
-    if not prompt or prompt.startswith("/") or APP_NOTICE.match(prompt):
+    if APP_NOTICE.match(prompt):
+        return 0
+    try:  # 끝 검사 훅(finish.py)이 비교할 "이번 차례" 시작 상태
+        turnstate.record(str(data.get("session_id") or ""), str(data.get("cwd") or os.getcwd()), prompt)
+    except Exception:
+        pass
+    if not prompt or prompt.startswith("/"):
         return 0
     out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": NOTE}}
     sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
