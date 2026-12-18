@@ -43,6 +43,12 @@ case("중간 일이라고 알린 뒤 고침 → 통과", None, lambda r, s: (sta
 case("작은 일 알림 → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE), tf.say("작은 일이에요. 확인: python x.py → OK", 2)]))[1])
 case("조사·문서 알림 → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE), tf.say("조사·문서 일이에요", 2)]))[1])
 case("이 세션에서 길잡이를 한 번도 안 부름 → 막음(길잡이 부르라고)", "길잡이(pmstack:guide)를 부르지", lambda r, s: (start(r, s), edit(s, r, [tf.say("고칠게요", 1)]))[1])
+case("앞 차례에서 사람이 /pmstack:guide를 직접 침(후속 요청) → 통과", None, lambda r, s: (start(r, s), edit(s, r, [
+    {"type": "user", "timestamp": tf.ts(-3600), "message": {"content": "<command-name>/pmstack:guide</command-name> 연속 손해"}}, tf.say("고칠게요", 1)]))[1])
+case("사람이 /pmstack:implement로 시작 → 통과", None, lambda r, s: (start(r, s, "/pmstack:implement 01"), edit(s, r, [tf.say("고칠게요", 1)]))[1])
+case("이번 차례에 Skill pmstack:diagnosing-bugs를 부름 → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, skill="pmstack:diagnosing-bugs"), tf.say("고칠게요", 2)]))[1])
+case("시간대 없는 기록 줄이 섞여도 검사함 → 막음", "길잡이(pmstack:guide)를 부르지", lambda r, s: (start(r, s), edit(s, r, [
+    {"type": "assistant", "timestamp": "2026-01-01T00:00:00", "message": {"content": [{"type": "text", "text": "옛 글"}]}}, tf.say("고칠게요", 1)]))[1])
 case("앞 차례에서 길잡이를 부름(후속 요청) → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", -3600, **GUIDE), tf.say("고칠게요", 1)]))[1])
 case("계획 파일(.scratch) → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE)], path=".scratch/x/spec.md"))[1])
 case("저장소 밖 파일 → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE)], path=str(tf.TMP / "out.md")))[1])
