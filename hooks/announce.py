@@ -2,12 +2,12 @@
 
 길잡이 규칙 "이어서 진행할 때는 만들기 전에 크기와 순서를 한 줄로 알린다"를 강제한다.
 이번 요청에서 `pmstack:guide`를 불렀는데 아직 일의 크기(작은 일·중간 일·큰 일·조사·문서·단계 밖)를 말하지 않은 채
-저장소 파일을 고치려 하면 한 번 막고 먼저 알리게 한다. 크기를 말하면 중간 일의 질문(grilling) 흐름에 들어간다.
+저장소 파일을 고치려 하면 두 번까지 막고 먼저 알리게 한다. 크기를 말하면 중간 일의 질문(grilling) 흐름에 들어간다.
 - 사람이 `/pmstack:guide …`로 직접 부른 것도 길잡이를 부른 것으로 본다. 셸로 고치는 것은 못 본다(끝 검사가 관문으로 잡는다).
-- 길잡이를 이 세션에서 한 번도 안 부르고 고치려 해도 한 번 막는다(NO_GUIDE). 앞 차례에서 불렀으면(사람이 친 `/pmstack:guide` 포함) 후속 요청으로 보고,
+- 길잡이를 이 세션에서 한 번도 안 부르고 고치려 해도 막는다(같은 두 번 한도)(NO_GUIDE). 앞 차례에서 불렀으면(사람이 친 `/pmstack:guide` 포함) 후속 요청으로 보고,
   이번 요청이 다른 pmstack 스킬(`/pmstack:implement`, Skill `pmstack:tdd` 등)로 진행 중이면 그 흐름으로 보고 통과.
 - 막지 않는 때: 서브에이전트(agent_id)의 편집, 계획 파일(.scratch/·.claude/)·저장소 밖 파일, 자기 절차가 있는 흐름,
-  이 요청에서 이미 한 번 막았을 때, 환경변수 PMSTACK_ANNOUNCE_OFF=1, 무엇이든 읽지 못할 때.
+  이 요청에서 이미 두 번 막았을 때, 환경변수 PMSTACK_ANNOUNCE_OFF=1, 무엇이든 읽지 못할 때.
 """
 import json
 import os
@@ -23,12 +23,13 @@ from finish import read_tail, text_of, when  # noqa: E402
 
 SIZE = re.compile(r"(작은|중간)\s*일|큰\s*일(?!\s*(났|이\s*났|나))|조사\s*[·ㆍ.]?\s*문서|단계\s*밖")  # "큰일 났어요"는 빼고
 GUIDE_CMD = re.compile(r"^\s*/(pmstack:)?guide\b")
+MAX_BLOCKS = 2  # 한 번 막힌 뒤 알리지 않고 다른 파일을 고치려 한 적이 있다. 두 번까지 막고 그 뒤는 통과(끝없이 막지 않게)
 PM_CMD = re.compile(r"/pmstack:([\w-]+)")
 EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 NO_GUIDE = (
     "[pmstack 알림 검사] 이 세션에서 아직 길잡이(pmstack:guide)를 부르지 않고 저장소 파일을 고치려 한다. "
     "이 폴더는 파일을 바꾸는 일이면 먼저 Skill 도구로 `pmstack:guide`를 부른다(args에 사용자 요청 그대로). "
-    "길잡이가 정한 크기와 순서를 사람에게 한 줄로 알린 뒤 이어서 고친다. 이 검사는 요청마다 한 번만 막는다."
+    "길잡이가 정한 크기와 순서를 사람에게 한 줄로 알린 뒤 이어서 고친다. 이 검사는 요청마다 두 번까지 막는다."
 )
 
 REASON = (
@@ -49,7 +50,8 @@ def main() -> int:
         state = turnstate.load(sid)
         if not state or not state.get("ts") or not state.get("top") or state.get("flow") in turnstate.OWN_FLOWS:
             return 0
-        if state.get("announce_blocked") == state["ts"] or state.get("announced") == state["ts"]:
+        blocks = int(state.get("announce_n") or 0) if state.get("announce_blocked") == state["ts"] else 0
+        if blocks >= MAX_BLOCKS or state.get("announced") == state["ts"]:
             return 0
         inp = data.get("tool_input") or {}
         target = str(inp.get("file_path") or inp.get("notebook_path") or "")
@@ -73,6 +75,8 @@ def main() -> int:
         if fresh.get("ts") != state["ts"]:
             return 0  # 그사이 새 요청이 들어왔다
         fresh["announced" if said else "announce_blocked"] = state["ts"]
+        if not said:
+            fresh["announce_n"] = blocks + 1
         turnstate.save(sid, fresh)
         if said:
             return 0

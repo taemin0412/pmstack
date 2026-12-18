@@ -58,11 +58,21 @@ case("Bash 같은 다른 도구 → 통과", None, lambda r, s: (start(r, s), ed
 def once(repo, sid):
     start(repo, sid)
     first = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)])
-    second = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)])
-    return second if first else "첫 번째를 막지 않음"
+    second = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], path="b.txt")
+    third = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)])
+    if not first or not second:
+        return "첫 번째나 두 번째(다른 파일)를 막지 않음"
+    return third
 
 
-case("한 요청에 한 번만 막음 → 두 번째는 통과", None, once)
+def said_after(repo, sid):
+    start(repo, sid)
+    edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)])
+    return edit(sid, repo, [tf.tool("Skill", 1, **GUIDE), tf.say("작은 일이에요. 확인: 시험 3개 통과", 2)])
+
+
+case("한 요청에 두 번까지 막음(다른 파일도) → 세 번째는 통과", None, once)
+case("한 번 막힌 뒤 크기를 알리면 → 통과", None, said_after)
 
 
 def new_request(repo, sid):
