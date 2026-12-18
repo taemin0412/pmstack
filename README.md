@@ -9,6 +9,22 @@ pstack(일하는 방법: 원칙·검증·깊은 리뷰)과 mattpocock skills(일
 
 사람은 "무엇을 만들지"를 정하고, 에이전트는 "어떻게 만들지"를 묻지 않고 진행한다. 배우는 날에는 요청에 "학습 모드"를 붙인다.
 
+## 다른 사람이 설치하기
+
+필요한 것: Claude Code, git, 파이썬 3.10 이상(`python` 명령으로 실행돼야 한다. 맥·리눅스에서 `python3`만 있으면 `python`이 그것을 가리키게 한다).
+
+쓰려는 프로젝트 폴더에서:
+
+```
+claude plugin marketplace add taemin0412/pmstack
+claude plugin install pmstack@pmstack-local --scope project
+```
+
+- 새 세션부터 켜진다. 업데이트: `claude plugin marketplace update pmstack-local` → `claude plugin update pmstack@pmstack-local --scope project`.
+- **자동 커밋은 기본으로 꺼져 있다.** 끄면 완료 관문을 통과한 뒤 커밋할지 한 번 묻는다. 묻지 않고 작업 브랜치에 커밋하게 하려면 환경변수 `PMSTACK_AUTO_COMMIT=1`을 켠다(예: `~/.claude/settings.json`의 `"env": {"PMSTACK_AUTO_COMMIT": "1"}`). 푸시는 어느 쪽이든 하지 않는다.
+- 훅 끄기: `PMSTACK_ENTRY_OFF=1`(입구), `PMSTACK_ANNOUNCE_OFF=1`(알림 검사).
+- `evals/heldout-cases.json`은 만든 사람 PC의 저장소를 쓰는 점수판 경우라 다른 PC에서는 돌지 않는다. `evals/pnl-cases.json`은 저장소 경로만 바꾸면 쓸 수 있다.
+
 ## 쓰는 법
 
 - 이번 실행에만 붙여 보기: `claude --plugin-dir C:\Users\01037\pmstack`

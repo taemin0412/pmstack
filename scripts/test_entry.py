@@ -46,6 +46,12 @@ for bad in (b"not json", b"\xff\xfe", b"", b"[]", b"null", b'{"prompt": null}', 
     if code != 0 or out:
         fails.append(f"깨진 입력에 종료 코드 0·빈 출력이 아님({bad!r}): {code} {out!r}")
 
+for val, want, bad in (("1", "자동 커밋: 켜짐", "꺼짐"), ("", "자동 커밋: 꺼짐", "켜짐")):
+    code, out = run(payload("버튼 색 바꿔 줘"), {"PMSTACK_AUTO_COMMIT": val})
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"] if out.strip() else ""
+    if want not in ctx or bad in ctx:
+        fails.append(f"PMSTACK_AUTO_COMMIT={val!r}인데 '{want}'가 아님: {ctx[-120:]!r}")
+
 if fails:
     print("\n".join(fails))
     print("FAIL")
