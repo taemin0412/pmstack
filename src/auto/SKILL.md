@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 이름 규칙(`<slug>`는 만들 것을 영어 소문자·하이픈으로 줄인 것):
 - 기준 브랜치 `auto/<slug>-base`, 후보 브랜치 `auto/<slug>-<n>`, 합친 결과 브랜치 `auto/<slug>`.
-- 저장소 밖 작업 폴더 `<저장소>.wt/`(저장소 폴더 옆): 채점 기준 `auto-<slug>-rubric.md`, 결정 기록 `auto-<slug>-trail.tsv`(`pmstack:show-me-your-work` 형식, 계약·인원·후보 결과·바탕·옮긴 것·끝 판정마다 한 줄), 합치기 worktree `auto-<slug>/`, 비교용 임시 worktree `auto-<slug>-check-<n>/`.
+- 저장소 밖 작업 폴더 `<저장소>.wt/`(저장소 폴더 옆): 채점 기준 `auto-<slug>-rubric.md`, 결정 기록 `auto-<slug>-trail.tsv`(`pmstack:show-me-your-work` 형식. 아래 단계 끝마다 `phase` 칸이 `계약`·`인원`·`퍼뜨리기`(후보마다 결과 한 줄)·`재확인`·`심판`·`합치기`(바탕과 옮긴 것)·`done-gate`·`리뷰`·`정리`·`끝`인 줄을 그 자리에서 바로 하나씩 덧붙인다. 나중에 몰아 쓰지 않는다), 합치기 worktree `auto-<slug>/`, 비교용 임시 worktree `auto-<slug>-check-<n>/`.
 
 시작할 때 단계마다 할 일 목록을 연다: 준비, 계약, 인원, 퍼뜨리기, 비교, 합치기, 확인, 보고.
 
@@ -63,7 +63,7 @@ Agent 도구로 N명을 **한 메시지에** `run_in_background: true`, `isolati
 ## 4. 비교
 
 - 후보마다 먼저 `git diff <기준 커밋> auto/<slug>-<n> -- .scratch/auto-<slug>/ <확인 파일들>`을 본다. 비어 있지 않으면(계약서나 확인을 고쳤으면) 그 후보는 바탕이 될 수 없다.
-- 보고를 믿지 않고, 메인이 후보 브랜치마다 `git worktree add <저장소>.wt/auto-<slug>-check-<n> auto/<slug>-<n>`로 임시 폴더를 만들어 **기준 커밋의 확인 방법**(`git show <기준 커밋>:.scratch/auto-<slug>/contract.md`에서 읽은 것)을 직접 다시 돌린다. 확인을 통과하지 못한 후보는 바탕이 될 수 없다(좋은 부분은 옮길 수 있다).
+- 보고를 믿지 않고, 메인이 후보 브랜치마다(전체 출력은 `<저장소>.wt/auto-<slug>-check-<n>.log`에 저장하고, 메인은 종료 코드, 실패 표시(`failed`, `error`, `Traceback`)를 grep한 결과, 마지막 줄만 받는다. 메인 컨텍스트를 아끼려고) `git worktree add <저장소>.wt/auto-<slug>-check-<n> auto/<slug>-<n>`로 임시 폴더를 만들어 **기준 커밋의 확인 방법**(`git show <기준 커밋>:.scratch/auto-<slug>/contract.md`에서 읽은 것)을 직접 다시 돌린다. 확인을 통과하지 못한 후보는 바탕이 될 수 없다(좋은 부분은 옮길 수 있다).
 - 비교표를 만든다: 후보, 모델·방향, 확인 통과 수, 테스트 수, 바뀐 줄 수, 새로 쓴 외부 의존, 약점.
 - `pmstack:arena`의 Phase C처럼, 메인과 다른 계열 모델의 읽기 전용 심판 한 명에게 채점 기준과 후보 브랜치를 주고 바탕을 추천받는다. 메인도 채점 기준별로 따로 매긴다. 둘이 다르면 두 근거를 다 읽고 정한다.
 - 바탕은 확인을 통과한 후보 중 다음 사람이 깨뜨리지 않고 넓히기 가장 쉬운 것이다. 비슷하면 더 작고 단순한 쪽이다.
@@ -77,12 +77,13 @@ Agent 도구로 N명을 **한 메시지에** `run_in_background: true`, `isolati
 ## 6. 확인
 
 - 옮긴 것마다 그 동작을 일으키는 확인을 하나씩 더하고, `pmstack:done-gate`로 계약서 확인 + 옮긴 것의 확인을 돌린다. 통과하면 커밋한다(푸시 안 함).
-- `pmstack:standards-review <기준 커밋>`으로 리뷰한다. 고친 것이 있으면 다시 `done-gate` → 커밋.
+- `pmstack:standards-review <기준 커밋>`으로 리뷰한다. 고친 것이 있으면 다시 `done-gate` → 커밋. 이 리뷰는 건너뛰지 않는다. 메인 컨텍스트가 모자라면 읽기 전용 서브에이전트 하나에게 `standards-review` 스킬 파일 경로와 기준 커밋·합치기 worktree를 주고 두 축 보고만 받는다. 그 서브에이전트가 다시 서브에이전트를 띄울 수 없으면 두 축(표준, 명세)을 차례로 직접 보게 한다. 스킬 파일은 pmstack 플러그인 폴더의 `skills/standards-review/SKILL.md`다.
 - 4단계의 비교용 임시 worktree(`auto-<slug>-check-<n>`)는 `git worktree remove`로 정리한다. 후보 worktree와 브랜치는 증거로 남긴다.
 
 ## 7. 끝 보고 (한국어, 쉬운 말)
 
 1. 한 줄 결과: 무엇이 됐고 어느 브랜치에 있는지.
+1-1. 단계 확인표(trail의 `phase` 이름과 같다): 계약, 인원, 퍼뜨리기, 재확인, 심판, 합치기, done-gate, 리뷰, 정리 마다 "함" 또는 "건너뜀(이유)". trail.tsv에 그 단계 줄이 없으면 "함"이라고 쓰지 않는다. 하나라도 건너뛰었으면 결과 줄 앞에 "덜 됨:"을 붙인다.
 2. `done-gate` 보고 양식. 결과는 합치기 worktree에 있으니 커밋 줄에 "본 체크아웃에는 아직 없어요. 합치려면 그 폴더에서 `git merge auto/<slug>`"를 붙인다.
 3. 비교표와 바탕을 고른 이유, 심판 의견(같았는지 달랐는지).
 4. 옮긴 것(어느 후보에서), 버린 것과 이유, 빠진 후보.

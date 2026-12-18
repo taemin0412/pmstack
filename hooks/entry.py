@@ -2,20 +2,25 @@
 
 슬래시 명령 없이 말로 시켜도 길잡이(pmstack:guide)가 켜지게, 요청마다 한 줄 알림을 붙인다.
 - 슬래시 명령(/...)으로 시작하는 메시지에는 붙이지 않는다(이미 스킬이 정해짐).
+- 통째로 <태그>…</태그> 모양인 메시지(앱이 붙인 작업 완료 알림 등)에도 붙이지 않는다.
 - 환경변수 PMSTACK_ENTRY_OFF=1 이면 끈다.
 - 입력을 읽지 못해도 사용자의 요청을 막지 않는다(항상 종료 코드 0).
 """
 import json
 import os
+import re
 import sys
 
 NOTE = (
     "[pmstack 입구] 이 폴더는 pmstack을 쓴다. 이 메시지가 무언가를 만들거나 고치거나 문서를 쓰라는 요청이고, "
-    "이 대화에서 아직 `pmstack:guide`를 부르지 않았으면 다른 일보다 먼저 Skill 도구로 `pmstack:guide`를 "
+    "새 일이면(이 대화에서 아직 `pmstack:guide`를 부르지 않았거나, 앞 일을 보고로 끝낸 뒤 온 다른 일이면) 다른 일보다 먼저 Skill 도구로 `pmstack:guide`를 "
     "부르고(args에 사용자 요청 그대로) 그 흐름을 따른다. 부르지 않는 때: 질문·설명·조회만일 때, "
-    "이미 다른 pmstack 스킬(auto, grilling, implement-spec 등)이 돌고 있거나 내가 방금 한 질문에 답하는 메시지일 때. "
+    "이미 다른 pmstack 스킬(auto, grilling, implement-spec 등)이 돌고 있을 때, 내가 방금 한 질문·선택지에 답하거나 방금 보고한 일에 대한 말(\"했어\", \"되돌려 줘\", \"값이 달라요\", \"안 돼\"·\"안 보여\" 신고)일 때. "
     "이미 길잡이 흐름 안이면 그 규칙(\"안 돼\"를 들으면, \"잠깐\")을 이어서 따른다."
 )
+
+# 통째로 <태그 ...>…</태그> 모양: 사람이 쓴 요청이 아니라 앱·도구가 붙인 알림(작업 완료 알림, 예약 점검문 등).
+APP_NOTICE = re.compile(r"<([A-Za-z][\w-]*)\b[^>]*>.*</\1>\s*\Z", re.S)
 
 
 def main() -> int:
@@ -28,7 +33,7 @@ def main() -> int:
     if not isinstance(data, dict) or not isinstance(data.get("prompt"), str):
         return 0
     prompt = data["prompt"].lstrip()
-    if not prompt or prompt.startswith("/"):
+    if not prompt or prompt.startswith("/") or APP_NOTICE.match(prompt):
         return 0
     out = {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": NOTE}}
     sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
