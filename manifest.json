@@ -45,7 +45,8 @@
   },
   "handwritten": [
     "src/guide",
-    "src/done-gate"
+    "src/done-gate",
+    "src/auto"
   ],
   "overlays": {
     "tdd": ["overlays/tdd-cheap-first.md", "overlays/tdd-evidence.md"],
