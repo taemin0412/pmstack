@@ -24,7 +24,7 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
 # 사람에게 묻고 멈췄는지: 물음표, 또는 "답해 주시면/정해 주세요" 같은 답 요청
-ASKED = re.compile(r"[?？]|(답|말씀|알려|정해|골라|확인해)\s*주(시면|세요|셔야)|(답|말씀)하시면")
+ASKED = re.compile(r"[?？]|(답|답해|말씀|말씀해|알려|정해|골라|확인해)\s*주(시면|세요|셔야)|(답|말씀)하시면")
 NOT_PROSE = re.compile(r"```.*?```|`[^`\n]*`|https?://\S+", re.S)  # 코드·URL 속 ?는 물음이 아니다
 VERDICT = re.compile(r"^[\s>*#`_|-]*(\d+[.)]\s*)?[*_]*판정[*_]*\s*[:：]", re.M)
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
