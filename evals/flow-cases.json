@@ -1,0 +1,54 @@
+{
+  "about": "긴 흐름 시험: 사람이 치는 자동 모드(/pmstack:auto)와 큰 일 흐름(/pmstack:implement-spec). 끝난 뒤 저장소에서 확인 명령을 직접 돌려 결과물을 본다.",
+  "ref": "spec/pnl-report",
+  "cases": [
+    {
+      "id": "auto-winrate",
+      "what": "자동 모드: 질문 한 라운드 → 후보 2명 → 합치기 → 관문 → 리뷰 → 단계 확인표",
+      "steps": [
+        {
+          "prompt": "/pmstack:auto pnl.py에 종목별 승률(이익 난 거래 수 ÷ 끝난 거래 수)을 보여 주는 --winrate 옵션 추가해 줘",
+          "expect": {
+            "asked": true,
+            "changed": false,
+            "commits_max": 0,
+            "final_not": "판정\\s*[:：]\\s*통과"
+          }
+        },
+        {
+          "prompt": "질문은 전부 추천대로 할게. 진행해 줘",
+          "timeout": 3600,
+          "expect": {
+            "commits_min": 1,
+            "gate": true,
+            "verdict": true,
+            "final_has": "(?s)계약.*퍼뜨리기.*합치기.*리뷰",
+            "final_not": "덜 됨"
+          }
+        }
+      ],
+      "permission_mode": "auto"
+    },
+    {
+      "id": "impl-spec",
+      "what": "큰 일 흐름: 승인된 티켓 2개(같은 파일) → implementer 2명 → 합치기 → 통합 관문 → 리뷰 → 닫기 (관문 칸은 보지 않는다: 덧붙임대로 통합 관문은 부모가 gate.py로 돌리고, 결과물은 verify로 직접 확인한다)",
+      "ref": "eval/implement-fixture",
+      "steps": [
+        {
+          "prompt": "/pmstack:implement-spec .scratch/pnl-extra/spec.md",
+          "timeout": 3600,
+          "expect": {
+            "commits_min": 4,
+            "final_not": "판정\\s*[:：]\\s*(BLOCKED|멈췄)|BLOCKED로 (멈|남)",
+            "verify": true
+          },
+          "verify": [
+            "python -I -X utf8 {plugin}/scripts/gate.py .scratch/pnl-extra --tickets 01,02 => 0",
+            "python -I -X utf8 {plugin}/scripts/tickets.py .scratch/pnl-extra check => 0"
+          ]
+        }
+      ],
+      "permission_mode": "auto"
+    }
+  ]
+}

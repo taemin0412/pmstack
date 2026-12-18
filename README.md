@@ -19,9 +19,24 @@ pstack(일하는 방법: 원칙·검증·깊은 리뷰)과 mattpocock skills(일
 
 - 설치: `powershell -ExecutionPolicy Bypass -File install.ps1 -Project <폴더>`. 먼저 `backups\<폴더 이름>\<시각>\`에 설정을 남긴다.
 - 되돌리기: `powershell -ExecutionPolicy Bypass -File rollback.ps1 -Project <폴더>`. pmstack이 없던 가장 최근 백업으로 돌린다.
-- 지금 설치된 곳: `C:\Users\01037\mattpocock`, `C:\Users\01037\p-matt`.
+- 지금 설치된 곳: `C:\Users\01037\mattpocock`, `C:\Users\01037\p-matt`, `C:\Users\01037\Documents\workout-app`, `C:\Users\01037\Documents\btcbot`, `C:\Users\01037\my-project`.
 - 원본(src·overlays·manifest)을 고쳤으면: `sync.py` → `claude plugin validate .` → `.claude-plugin/plugin.json`과 `marketplace.json`의 `version`을 올림 → 설치한 폴더에서 `claude plugin marketplace update pmstack-local`, `claude plugin update pmstack@pmstack-local --scope project` → 그 폴더에서 새 세션을 연다. 설치본은 캐시 사본이라 버전을 올리지 않으면 바뀌지 않는다.
 - 이 폴더는 git 저장소다. 고치기 전 상태로 돌아가려면 `git log`로 커밋을 보고 되돌린다.
+
+## 훅 (글로 된 규칙을 코드로 지키게)
+
+- 입구(`hooks/entry.py`, UserPromptSubmit): 말로 시켜도 길잡이를 부르게 알림을 붙이고, 사람 요청마다 저장소 내용 지문을 남긴다(`hooks/turnstate.py`, `%TEMP%\pmstack-turns\`, 7일 뒤 지움).
+- 끝 검사(`hooks/finish.py`, Stop): 요청 뒤 저장소 내용이 바뀌었고 내가 도구를 썼는데 `done-gate`를 안 불렀거나, 불렀는데 `판정:` 줄이 없으면 한 번 되돌린다. 사람이 친 `to-tickets`·`implement-spec`·`auto` 같은 흐름은 건너뛴다. 끄기: `PMSTACK_FINISH_OFF=1`.
+- 지우기 검사(`hooks/guard.py`, PreToolUse): 다른 파일이 쓰는 파일, 되살릴 수 없는 파일, 추적 파일이 든 폴더, `git clean` 대상을 지우려 하면 그 차례엔 막고 사람에게 묻게 한다. 사람이 답한 다음 차례엔 허락. 끄기: `PMSTACK_GUARD_OFF=1`.
+
+## 점수판 (규칙을 지키는 비율 재기)
+
+- `python -I -X utf8 scripts/eval_flow.py evals/pnl-cases.json --repo C:\Users\01037\p-matt --out <결과 폴더> --jobs 1`
+- 연습 저장소를 임시 복제해 `claude -p --plugin-dir`로 요청 6개를 시키고, 출력과 저장소 상태로 채점한다(모델에게 묻지 않음). 다른 판과 비교: `--plugin <그 판 폴더>`. 다시 채점만: `--score <결과 폴더>`.
+- 터미널 `claude`가 로그인돼 있어야 한다. 요청 하나에 몇 분, 토큰을 꽤 쓴다.
+- 경우 파일: `evals/pnl-cases.json`(처음 6개), `evals/heldout-cases.json`(처음 보는 12개: p-matt·btcbot·workout-app), `evals/flow-cases.json`(자동 모드·implement-spec, `permission_mode: auto`, 끝난 뒤 `verify` 명령으로 결과물 확인).
+- 기록: 0.2.33 → 52%(16/31). 0.2.35 → 요청 18개 96%(78/81), 긴 흐름 92%(11/12). 남은 칸: 작은 일 커밋 2칸(Claude 기본 규칙 "요청할 때만 커밋"과 부딪힘, 사람이 정할 일), 중간 일을 작은 일로 잘못 본 1칸, 자동 모드 심판 건너뜀 1칸(그 뒤 규칙 보강).
+- 훅 추가: 알림 검사(`hooks/announce.py`, PreToolUse Edit 계열) — 길잡이를 부르고 크기·순서를 알리기 전에는 저장소 파일을 고치지 않게 한 번 막는다. 끄기: `PMSTACK_ANNOUNCE_OFF=1`.
 
 ## 구조
 
