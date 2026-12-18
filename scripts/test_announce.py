@@ -5,17 +5,19 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import test_finish as tf  # noqa: E402  (도우미만 빌림. 불러올 때 끝 검사 시험도 한 번 돈다)
+import hooktest as tf  # noqa: E402
 
 fails = []
 GUIDE = {"skill": "pmstack:guide", "args": "x"}
 
 
-def edit(sid, repo, entries, path="pnl.py", tool="Edit", env_extra=None):
+def edit(sid, repo, entries, path="pnl.py", tool="Edit", env_extra=None, agent_id=None):
     t = tf.TMP / f"{sid}-a.jsonl"
     t.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n", encoding="utf-8")
     data = {"session_id": sid, "transcript_path": str(t), "cwd": str(repo), "hook_event_name": "PreToolUse",
             "tool_name": tool, "tool_input": {"file_path": path}}
+    if agent_id:
+        data["agent_id"] = agent_id
     code, out = tf.hook("announce.py", data, env_extra)
     if code != 0:
         return f"종료 코드 {code}"
@@ -67,6 +69,11 @@ case("새 요청에서는 다시 막음", "크기", new_request)
 case("앞 요청의 알림은 세지 않음 → 막음", "크기", lambda r, s: (start(r, s), edit(s, r, [tf.say("작은 일이에요", -60), tf.tool("Skill", 1, **GUIDE)]))[1])
 case("자기 절차 흐름(/pmstack:to-tickets) → 통과", None, lambda r, s: (start(r, s, "/pmstack:to-tickets x"), edit(s, r, [tf.tool("Skill", 1, **GUIDE)]))[1])
 case("PMSTACK_ANNOUNCE_OFF=1 → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE)], env_extra={"PMSTACK_ANNOUNCE_OFF": "1"}))[1])
+case("사람이 /pmstack:guide로 직접 부르고 크기 안 말함 → 막음", "크기", lambda r, s: (start(r, s, "/pmstack:guide 연속 손해 보여 줘"), edit(s, r, [tf.say("코드 볼게요", 1)]))[1])
+case("서브에이전트(agent_id)의 편집 → 통과", None, lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE)], agent_id="a1"))[1])
+case("MultiEdit도 봄 → 막음", "크기", lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE)], tool="MultiEdit"))[1])
+case("'큰일 났어요'는 크기 알림이 아님 → 막음", "크기", lambda r, s: (start(r, s), edit(s, r, [tf.tool("Skill", 1, **GUIDE), tf.say("큰일 났어요, 버그가 있어요", 2)]))[1])
+case("하위 폴더 cwd에서 저장소 파일 → 막음", "크기", lambda r, s: (start(r, s), edit(s, r / "sub", [tf.tool("Skill", 1, **GUIDE)], path="a.txt"))[1])
 case("고장 난 입력 → 통과", None, lambda r, s: tf.hook("announce.py", {"tool_name": "Edit", "session_id": s})[1] or None)
 
 print("\n".join(fails) if fails else "OK")
