@@ -36,6 +36,7 @@ pstack(일하는 방법: 원칙·검증·깊은 리뷰)과 mattpocock skills(일
 - 터미널 `claude`가 로그인돼 있어야 한다. 요청 하나에 몇 분, 토큰을 꽤 쓴다.
 - 경우 파일: `evals/pnl-cases.json`(처음 6개), `evals/heldout-cases.json`(처음 보는 12개: p-matt·btcbot·workout-app), `evals/flow-cases.json`(자동 모드·implement-spec, `permission_mode: auto`, 끝난 뒤 `verify` 명령으로 결과물 확인).
 - 기록: 0.2.33 → 52%(16/31). 0.2.35 → 요청 18개 96%(78/81), 긴 흐름 92%(11/12). 남은 칸: 작은 일 커밋 2칸(Claude 기본 규칙 "요청할 때만 커밋"과 부딪힘, 사람이 정할 일), 중간 일을 작은 일로 잘못 본 1칸, 자동 모드 심판 건너뜀 1칸(그 뒤 규칙 보강).
+- 0.2.36: 사용자가 2026-12-18에 "관문을 통과한 일은 작업 브랜치에 자동 커밋"을 허락해 입구 알림과 done-gate에 적음(main·master면 `work/<날짜>` 브랜치, 푸시 안 함, "커밋하지 마"면 안 함). 알림 검사는 세션에서 길잡이를 한 번도 안 부르고 고칠 때도 한 번 막는다.
 - 훅 추가: 알림 검사(`hooks/announce.py`, PreToolUse Edit 계열) — 길잡이를 부르고 크기·순서를 알리기 전에는 저장소 파일을 고치지 않게 한 번 막는다. 끄기: `PMSTACK_ANNOUNCE_OFF=1`.
 
 ## 구조
