@@ -57,9 +57,10 @@ case("Bash 같은 다른 도구 → 통과", None, lambda r, s: (start(r, s), ed
 
 def once(repo, sid):
     start(repo, sid)
-    first = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)])
-    second = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], path="b.txt")
-    third = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)])
+    nobatch = {"PMSTACK_ANNOUNCE_BATCH": "0"}
+    first = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], env_extra=nobatch)
+    second = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], path="b.txt", env_extra=nobatch)
+    third = edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], env_extra=nobatch)
     if not first or not second:
         return "첫 번째나 두 번째(다른 파일)를 막지 않음"
     return third
@@ -73,6 +74,15 @@ def said_after(repo, sid):
 
 case("한 요청에 두 번까지 막음(다른 파일도) → 세 번째는 통과", None, once)
 case("한 번 막힌 뒤 크기를 알리면 → 통과", None, said_after)
+
+
+def batch(repo, sid):
+    start(repo, sid)
+    got = [edit(sid, repo, [tf.tool("Skill", 1, **GUIDE)], path=f"f{i}.txt") for i in range(4)]
+    return None if all(got) else f"한꺼번에 낸 편집 중 통과한 것이 있음: {got}"
+
+
+case("한꺼번에(몇 초 안) 낸 편집 4개는 한 번으로 세어 모두 막음", None, batch)
 
 
 def new_request(repo, sid):

@@ -74,9 +74,13 @@ def main() -> int:
         fresh = turnstate.load(sid) or {}
         if fresh.get("ts") != state["ts"]:
             return 0  # 그사이 새 요청이 들어왔다
+        if fresh.get("announce_blocked") == state["ts"]:
+            blocks = int(fresh.get("announce_n") or 0)
         fresh["announced" if said else "announce_blocked"] = state["ts"]
         if not said:
-            fresh["announce_n"] = blocks + 1
+            now = time.time()
+            if now - float(fresh.get("announce_at") or 0) >= float(os.environ.get("PMSTACK_ANNOUNCE_BATCH", "4")):
+                fresh["announce_n"], fresh["announce_at"] = blocks + 1, now  # 한꺼번에 낸 편집(몇 초 안)은 한 번으로 센다
         turnstate.save(sid, fresh)
         if said:
             return 0
